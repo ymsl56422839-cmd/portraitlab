@@ -7,7 +7,7 @@
   "weights_license": "Apache-2.0",
   "code_license": "Apache-2.0",
   "model_card": {
-    "file": "MODEL-CARD.md",
+    "file": "MODEL-CARD.txt",
     "url": "https://modelscope.cn/api/v1/models/damo/cv_unet_skin_retouching_torch/repo?Revision=30f890aab89b787aae93c3f396dbf32714bd950e&FilePath=README.md",
     "sha256": "f36f1d5d9b2b7c06bf1b60e63e87ac5bf69b0d1f371c53d59949ea281c111d54",
     "license_evidence": "YAML front matter: license: Apache License 2.0"

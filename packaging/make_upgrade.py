@@ -20,7 +20,7 @@ ROOT_FILES = (
     'PortraitLab.exe', 'Microsoft.Web.WebView2.Core.dll',
     'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll',
     'webview2-manifest.json', 'portable-build.json', 'source-manifest.json',
-    'PORTABLE-README.txt', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md',
+    'PORTABLE-README.txt', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt',
     'MODEL_LICENSES.md', 'REPRODUCING.md',
 )
 REQUIRED = tuple(name for name in ROOT_FILES if name not in ('NOTICE', 'MODEL_LICENSES.md', 'REPRODUCING.md'))
@@ -106,7 +106,7 @@ def main():
         '通用、长者人像、成人人像、少年人像四类共 53 个预设，修肤、明暗和色彩分组应用。\n'
         '保留矩形调整、模型状态入口与鼠标所在视窗的 V 轮换快捷键；无需新增模型。\n'
         '修补不是语义去痘，须检查痣、雀斑与妆面；二维塑形可能影响临近发丝、饰物和背景。\n'
-        '完整操作与限制见 app/docs/EDIT_TOOLS.md；制作方式、来源与验证记录随 app/docs 提供。\n\n'
+        '操作与限制、制作方式、来源与验证记录见 app/README.md。\n\n'
         '1. 先保存当前操作并关闭所有照影 / PortraitLab 窗口，确认处理与模型下载任务已停止。只再开一个窗口会复用旧后台。\n'
         '2. 升级前备份 app、PortraitLab.exe、同级 DLL/清单/说明、Licenses 和 Data（照片、参数、设置及模型）。\n'
         '3. 将本 ZIP 的全部内容直接解压到原软件目录，与 PortraitLab.exe 放在同一级，选择覆盖程序文件。\n'
@@ -117,7 +117,7 @@ def main():
         '原版 Python / AI 运行环境继续使用，已有照片、编辑参数、收藏和模型保留。补丁不包含新模型。\n'
         '旧预览缓存会按新版处理重算；原尺寸处理后缩图与旧版缩图修片可能有细节差异，不承诺旧预览像素完全相同。\n'
         '桌面界面需要 Microsoft Edge WebView2 Evergreen Runtime。缺少时程序会提供微软官方链接；该浏览器组件不包含在升级包内，适用微软自己的许可条款。\n'
-        'WebView2 SDK 原始许可与来源见 Licenses/WebView2；应用与模型的其他许可见 THIRD_PARTY_NOTICES.md。\n'
+        'WebView2 SDK 原始许可与来源见 Licenses/WebView2；应用与模型的其他许可见 THIRD_PARTY_NOTICES.txt。\n'
     )
     target = checked(output / f'PortraitLab-{version}-Windows-Upgrade.zip')
     partial = checked(target.with_suffix('.zip.part'))

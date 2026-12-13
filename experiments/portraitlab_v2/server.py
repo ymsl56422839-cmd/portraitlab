@@ -19,10 +19,12 @@ import os
 from pathlib import Path
 import queue
 import secrets
+import shutil
 import subprocess
 import threading
 from time import perf_counter
 import uuid
+from datetime import datetime, timezone
 
 import cv2
 import numpy as np
@@ -97,6 +99,8 @@ class Store:
         self.worker_queue = None
         self.worker_log = None
         self.closing = False
+        from experiments.portraitlab_v2.source_manager import SourceManager
+        self.sources = SourceManager(self)
         for p in self.photos.values():
             p.setdefault('manual_requests',{})
             if p['analysis']['status'] == 'running':
@@ -114,8 +118,12 @@ class Store:
     def snapshot(p):
         # Keep immutable asset generations with the edit: undo must never attach
         # previous parameters to a newly analysed person or candidate set.
-        return deepcopy({key:p[key] for key in ('selected_ids','strength','settings','candidates',
-            'analysis_generation','faces','face_index','_assets','preparation') if key in p})
+        result=deepcopy({key:p[key] for key in ('selected_ids','strength','settings','candidates',
+            'analysis_generation','faces','face_index','_assets','preparation','_source',
+            'source_revision','development','_edit_label','analysis') if key in p})
+        if result.get('analysis',{}).get('status')=='running':
+            result['analysis']={'status':'ready' if result.get('candidates') else 'idle','message':'已恢复此前的修补状态。'}
+        return result
 
     def persist(self):
         write_json(self.state_path, self.photos)
@@ -137,33 +145,76 @@ class Store:
             face['thumbnail_url'] = f'/api/photos/{identifier}/faces/{face["face_index"]}/thumbnail'
         return self.workspace.decorate(p)
 
-    def original(self, identifier):
-        with self.lock:
-            if identifier not in self.arrays:
-                self.arrays[identifier] = np.load(self.folder(identifier)/'original.npy', mmap_mode='r', allow_pickle=False)
-            return self.arrays[identifier]
+    def original(self, identifier, snapshot=None):
+        """Current developed 8-bit analysis proxy; never the precision master."""
+        return self.sources.array(identifier,snapshot)
+
+    def input_path(self, identifier, snapshot=None):
+        return self.sources.path(identifier,snapshot)
+
+    def linear(self, identifier, snapshot=None):
+        return self.sources.array(identifier,snapshot,linear=True)
 
     def import_path(self, path, name=None):
-        rgb = decode(path)
+        from experiments.portraitlab_v2.raw_processing import MAX_FILE_BYTES
+        path=Path(path)
+        if not path.is_file() or not 0<path.stat().st_size<=MAX_FILE_BYTES:
+            raise ValueError('原始照片不存在、为空或超过 512 MiB。')
         identifier = uuid.uuid4().hex
         directory = self.data/'photos'/identifier
         directory.mkdir(parents=True)
-        np.save(directory/'original.npy', rgb, allow_pickle=False)
-        h,w = rgb.shape[:2]
-        thumb = Image.fromarray(rgb); thumb.thumbnail((240,240))
-        thumb.save(directory/'thumbnail.png', icc_profile=SRGB)
-        p = {'id':identifier,'name':Path(name or path.name).name,'width':w,'height':h,'version':0,
-             'tile_size':TILE,'levels':max(1,math.ceil(math.log2(max(w,h)/TILE))+1),
-             'selected_ids':[],'strength':.7,'candidates':[],'faces':[], 'history':[], 'redo':[],
-             'analysis':{'status':'idle','message':'原片已载入。分析只提出候选，默认不修改照片。'},
-             'analysis_generation':'none','working_format':'8-bit sRGB input; float32 linear editing; 8-bit sRGB PNG output'}
-        from experiments.portraitlab_v2.workspace import defaults
-        p.update(settings=defaults(),_assets={},preparation={'status':'idle','analysis_ready':False,'skin_ready':False,'geometry_ready':False,
-            'message':'可先调整曝光与色彩；人像专项需准备照片。'})
-        with self.lock:
-            self.photos[identifier] = p
-            self.persist()
-        return self.public(identifier)
+        decoded=None
+        published=False
+        try:
+            original_file='source'+path.suffix.lower()
+            retained=directory/original_file
+            # Decode and hash the same retained bytes, even if the external file changes.
+            shutil.copyfile(path,retained)
+            decoded=self.sources.decode(retained)
+            rgb=decoded.proxy
+            if min(rgb.shape[:2])<16 or rgb.shape[0]*rgb.shape[1]>MAX_PIXELS:
+                raise ValueError('图像须至少 16×16，最多 8000 万像素。')
+            h,w=rgb.shape[:2]
+            np.save(directory/'original.npy',rgb,allow_pickle=False)
+            with Image.fromarray(rgb) as thumb:
+                thumb.thumbnail((240,240))
+                thumb.save(directory/'thumbnail.png',icc_profile=SRGB)
+            digest=hashlib.sha256()
+            with retained.open('rb') as stream:
+                for chunk in iter(lambda:stream.read(1024*1024),b''):digest.update(chunk)
+            # save releases the decoder's temporary mappings after their final use.
+            spec=self.sources.save(directory,decoded)
+            p = {'id':identifier,'name':Path(name or path.name).name,'width':w,'height':h,'version':0,
+                 'tile_size':TILE,'levels':max(1,math.ceil(math.log2(max(w,h)/TILE))+1),
+                 'selected_ids':[],'strength':.7,'candidates':[],'faces':[], 'history':[], 'redo':[],
+                 'analysis':{'status':'idle','message':'原片已载入。分析只提出候选，默认不修改照片。'},
+                 'analysis_generation':'none','working_format':'float32 linear-sRGB master; sRGB display; 8-bit PNG/JPEG or 16-bit TIFF output',
+                 '_original_file':original_file,'original_sha256':digest.hexdigest(),
+                 '_source':spec,'_initial_source':deepcopy(spec),'source_revision':spec['generation'],
+                 'initial_source_revision':spec['generation'],'_edit_label':'导入原片',
+                 'development':{'is_raw':decoded.is_raw,'status':'ready','recipe':decoded.recipe,
+                     'metadata':decoded.metadata,'message':'原件已保留，可随时重新显影。'}}
+            p['_initial_development']=deepcopy(p['development'])
+            from experiments.portraitlab_v2.workspace import defaults
+            p.update(settings=defaults(),_assets={},preparation={'status':'idle','analysis_ready':False,'skin_ready':False,'geometry_ready':False,
+                'message':'可先调整曝光与色彩；人像专项需准备照片。'})
+            with self.lock:
+                self.photos[identifier]=p
+                try:self.persist()
+                except Exception:
+                    self.photos.pop(identifier,None)
+                    raise
+                published=True
+            return self.public(identifier)
+        except Exception:
+            # This exact UUID directory was allocated above; never sweep other photos.
+            root=(self.data/'photos').resolve()
+            target=directory.resolve()
+            if not published and root==self.data.resolve()/'photos' and target.parent==root and target.name==identifier:
+                shutil.rmtree(target)
+            raise
+        finally:
+            if decoded is not None:self.sources.release(decoded)
 
     def _patch_data(self, identifier, candidate, generation):
         key = (identifier,generation,candidate['id'])
@@ -183,18 +234,21 @@ class Store:
                     self.patches[key] = value
             return self.patches[key]
 
-    def repair_region(self, identifier, bounds, selected_ids=None, strength=None, snapshot=None):
+    def repair_region(self, identifier, bounds, selected_ids=None, strength=None, snapshot=None, linear_output=False):
         with self.lock:
             p = snapshot or json.loads(json.dumps(self.photos[identifier]))
         x0,y0,x1,y1 = bounds
-        source = self.original(identifier)[y0:y1,x0:x1]
+        from experiments.portraitlab_v2 import retouch_engine as retouch
+        source = self.original(identifier,p)[y0:y1,x0:x1]
+        master = self.linear(identifier,p)[y0:y1,x0:x1] if linear_output else None
         selected = set(p['selected_ids'] if selected_ids is None else selected_ids)
         amount = p['strength'] if strength is None else strength
         changes = [c for c in p['candidates'] if c['id'] in selected and
                    c['bounds'][0]<x1 and c['bounds'][2]>x0 and c['bounds'][1]<y1 and c['bounds'][3]>y0]
         if not changes or not amount:
-            return source.copy()
-        result = source.astype(np.float32)
+            return master.copy() if linear_output else source.copy()
+        base_source=retouch.linear_to_srgb(master)*255 if linear_output else source.astype(np.float32)
+        result = base_source.copy()
         for c in changes:
             a,b,d,e = c['bounds']; ix0,iy0,ix1,iy1 = max(a,x0),max(b,y0),min(d,x1),min(e,y1)
             patch = self._patch_data(identifier,c,p['analysis_generation'])
@@ -202,31 +256,33 @@ class Store:
             target=result[iy0-y0:iy1-y0,ix0-x0:ix1-x0]
             if c.get('kind')=='manual':
                 alpha=patch['mask'][iy0-b:iy1-b,ix0-a:ix1-a,None]*amount
-                base=source[iy0-y0:iy1-y0,ix0-x0:ix1-x0]
+                base=base_source[iy0-y0:iy1-y0,ix0-x0:ix1-x0]
                 target[:]=base+(target-base)*(1-alpha)+delta*amount
             else:target+=delta*amount
+        if linear_output:return retouch.srgb_to_linear(np.clip(result/255,0,1))
         return np.rint(np.clip(result,0,255)).astype(np.uint8)
 
-    def region(self, identifier, bounds, selected_ids=None, strength=None, snapshot=None, settings=None):
+    def region(self, identifier, bounds, selected_ids=None, strength=None, snapshot=None, settings=None, linear_output=False):
         with self.lock:
             p=deepcopy(snapshot or self.photos[identifier])
         if selected_ids is not None:p['selected_ids']=selected_ids
         if strength is not None:p['strength']=strength
-        return self.workspace.render(identifier,list(bounds),p,settings=settings)
+        return self.workspace.render(identifier,list(bounds),p,settings=settings,linear_output=linear_output)
 
     def tile(self, identifier, kind, level, x, y, expected_version=None, draft=None, quality='native'):
         started = perf_counter()
         with self.lock:
             p = json.loads(json.dumps(self.photos[identifier]))
-            edit=deepcopy(self.workspace.drafts.get(identifier)) if kind=='preview' else None
-        if kind in ('result','preview') and expected_version is not None and expected_version != p['version']:
+            edit=deepcopy(self.workspace.drafts.get(identifier)) if kind in ('preview','preview_gray') else None
+        is_preview=kind in ('preview','preview_gray')
+        if kind!='original' and expected_version is not None and expected_version != p['version']:
             raise HTTPException(409, '画布版本已更新。')
-        if kind=='preview' and (not edit or edit['id']!=draft or edit['base_version']!=p['version']):
+        if is_preview and (not edit or edit['id']!=draft or edit['base_version']!=p['version']):
             raise HTTPException(409,'草稿已变化，请查看当前预览。')
-        if kind not in ('original','result','preview') or not 0<=level<p['levels'] or min(x,y)<0:
+        if kind not in ('original','developed','result','preview','gray','preview_gray') or not 0<=level<p['levels'] or min(x,y)<0:
             raise ValueError('图块坐标无效。')
         if quality not in ('native','interactive'):raise ValueError('预览质量无效。')
-        if level==0 or kind=='original':quality='native'
+        if level==0 or kind in ('original','developed','gray','preview_gray'):quality='native'
         scale=2**level
         x0,y0 = x*TILE*scale,y*TILE*scale
         x1,y1 = min(p['width'],x0+TILE*scale),min(p['height'],y0+TILE*scale)
@@ -238,8 +294,8 @@ class Store:
         elif settings==defaults():
             affected=tuple(c['id'] for c in p['candidates'] if c['id'] in p['selected_ids'] and
                 c['bounds'][0]<x1 and c['bounds'][2]>x0 and c['bounds'][1]<y1 and c['bounds'][3]>y0)
-            identity=(p['analysis_generation'] if affected else '',affected,p['strength'] if affected else 0)
-        else:identity=(p['version'],draft if kind=='preview' else '')
+            identity=(p.get('source_revision','legacy'),p['analysis_generation'] if affected else '',affected,p['strength'] if affected else 0)
+        else:identity=(p['version'],draft if is_preview else '')
         key = (identifier,kind,level,x,y,identity,quality)
         with self.lock:
             cached = self.cache.get(key)
@@ -249,8 +305,8 @@ class Store:
                 self.tile_metrics = self.tile_metrics[-2000:]
                 return cached
         with self.render_slots:
-            if kind=='original':
-                array=self.original(identifier)[y0:y1,x0:x1]
+            if kind in ('original','developed'):
+                array=self.sources.array(identifier,p,initial=kind=='original')[y0:y1,x0:x1]
                 if scale>1:array=downsample(array,scale)
             elif quality=='interactive':
                 self.workspace.validate_ready(p,settings)
@@ -264,16 +320,16 @@ class Store:
                     for left in range(x0,x1,edge):
                         with self.lock:
                             if self.closing:raise ValueError('原型正在退出。')
-                            if kind=='preview' and self.workspace.drafts.get(identifier,{}).get('id')!=draft:raise HTTPException(409,'草稿已变化。')
+                            if is_preview and self.workspace.drafts.get(identifier,{}).get('id')!=draft:raise HTTPException(409,'草稿已变化。')
                             if self.photos[identifier]['version']!=p['version']:raise HTTPException(409,'画布版本已更新。')
                         right,bottom=min(x1,left+edge),min(y1,top+edge)
-                        chunk=self.region(identifier,(left,top,right,bottom),snapshot=p,settings=edit['settings'] if edit else None)
+                        chunk=self.workspace.gray(identifier,(left,top,right,bottom),p,settings) if kind in ('gray','preview_gray') else self.region(identifier,(left,top,right,bottom),snapshot=p,settings=edit['settings'] if edit else None)
                         if scale>1:chunk=downsample(chunk,scale)
                         dy,dx=(top-y0)//scale,(left-x0)//scale
                         array[dy:dy+chunk.shape[0],dx:dx+chunk.shape[1]]=chunk
         with self.lock:
             if kind!='original' and self.photos[identifier]['version']!=p['version']:raise HTTPException(409,'画布版本已更新。')
-            if kind=='preview' and self.workspace.drafts.get(identifier,{}).get('id')!=draft:raise HTTPException(409,'草稿已变化。')
+            if is_preview and self.workspace.drafts.get(identifier,{}).get('id')!=draft:raise HTTPException(409,'草稿已变化。')
         encoded = png(array)
         with self.lock:
             if key not in self.cache:
@@ -329,6 +385,8 @@ class Store:
                 before=json.loads(json.dumps(p))
                 target.append(self.snapshot(p))
                 previous=source.pop();p.update(previous);p['version']+=1
+                from experiments.portraitlab_v2.workspace import validate_settings
+                if 'settings' in p:p['settings']=validate_settings(p['settings'],p['width'],p['height'])
                 try:self.persist()
                 except OSError:
                     self.photos[identifier]=before
@@ -378,7 +436,7 @@ class Store:
             generation=previous_generation if previous_generation!='none' else uuid.uuid4().hex
             directory=self.folder(identifier)/'analysis'/generation/'manual'/job_id
             directory.mkdir(parents=True)
-            request={'kind':'manual','input':str(self.folder(identifier)/'original.npy'),'strokes':strokes,
+            request={'kind':'manual','input':str(self.input_path(identifier)),'strokes':strokes,
                      'vendor':str(Path(self.vendor).resolve()),'models':str(Path(self.neural_models).resolve()),
                      'output':str(directory/'result'),'device':device,'cache_root':str(self.data/'cache'/'worker')}
             write_json(directory/'request.json',request)
@@ -466,7 +524,7 @@ class Store:
             directory=self.folder(identifier)/'analysis'/generation;directory.mkdir(parents=True)
             allowed=cv2.resize(analysis['face_mask'],(w,h),interpolation=cv2.INTER_LINEAR)[roi[1]:roi[3],roi[0]:roi[2]]
             np.save(directory/'allowed-mask.npy',allowed,allow_pickle=False)
-            request={'input':str(self.folder(identifier)/'original.npy'),'roi':roi,'allowed_mask':str(directory/'allowed-mask.npy'),
+            request={'input':str(self.input_path(identifier)),'roi':roi,'allowed_mask':str(directory/'allowed-mask.npy'),
                      'vendor':str(Path(self.vendor).resolve()),'models':str(Path(self.neural_models).resolve()),
                      'output':str(directory/'result'),'device':device,'threshold':.35,'cache_root':str(self.data/'cache'/'worker')}
             write_json(directory/'request.json',request)
@@ -541,7 +599,10 @@ class Store:
         if not response.get('ok'):raise ValueError('分析未完成：'+response.get('error','未知模型错误'))
         return response
 
-    def export(self,identifier,expected_version=None):
+    def export(self,identifier,expected_version=None,format='png',quality=95):
+        from experiments.portraitlab_v2.raw_processing import write_image
+        if format not in ('png','jpeg','tiff16'):raise ValueError('请选择 PNG、JPEG 或 16 位 TIFF。')
+        if isinstance(quality,bool) or not isinstance(quality,int) or not 1<=quality<=100:raise ValueError('JPEG 品质须在 1～100 之间。')
         with self.lock:
             p=deepcopy(self.photos[identifier])
             self.workspace.ensure_editable(p,p['version'] if expected_version is None else expected_version)
@@ -550,19 +611,19 @@ class Store:
         if p['analysis']['status']=='running':
             raise ValueError('分析完成后再导出。')
         folder=self.data/'exports';folder.mkdir(exist_ok=True)
-        name=identifier+'-'+uuid.uuid4().hex[:8]+'.png'
+        name=identifier+'-'+uuid.uuid4().hex[:8]+{'png':'.png','jpeg':'.jpg','tiff16':'.tif'}[format]
         target=folder/name
         # Disk-backed output keeps the 39MP workflow from allocating multiple
         # full float images. All processing is the same native tile renderer.
         scratch=target.with_suffix('.rgb')
-        result=np.memmap(scratch,mode='w+',dtype=np.uint8,shape=(p['height'],p['width'],3))
+        result=np.memmap(scratch,mode='w+',dtype=np.float32,shape=(p['height'],p['width'],3))
         try:
             with self.render_slots:
                 for y in range(0,p['height'],TILE):
                     for x in range(0,p['width'],TILE):
                         right,bottom=min(p['width'],x+TILE),min(p['height'],y+TILE)
-                        result[y:bottom,x:right]=self.region(identifier,(x,y,right,bottom),snapshot=p)
-            Image.fromarray(result).save(target,icc_profile=SRGB)
+                        result[y:bottom,x:right]=self.region(identifier,(x,y,right,bottom),snapshot=p,linear_output=True)
+            export_info=write_image(target,result,format=format,quality=quality)
         finally:
             result.flush();result._mmap.close();del result
             scratch.unlink(missing_ok=True)
@@ -571,8 +632,10 @@ class Store:
                     'applied_candidates':[{key:c.get(key) for key in ('id','kind','group_id','bounds','patch_sha256')}
                                           for c in p['candidates'] if c['id'] in p['selected_ids']],
                     'dimensions':[p['width'],p['height']],'working_format':p['working_format'],
-                    'settings':p.get('settings',{}),'version':p['version']})
-        return {'path':str(target),'url':'/api/exports/'+name}
+                    'settings':p.get('settings',{}),'version':p['version'], 'development':p.get('development'),
+                    'original_sha256':p.get('original_sha256'),'source_revision':p.get('source_revision'),
+                    'output':export_info})
+        return {'path':str(target),'url':'/api/exports/'+name,**export_info}
 
     def close(self):
         with self.lock:
@@ -585,6 +648,7 @@ class Store:
             except subprocess.TimeoutExpired:self.process.kill();self.process.wait()
         if self.worker_log:self.worker_log.close()
         if self.engine:self.engine.close()
+        self.sources.close()
 
 
 def create_app(data,port=18891,**configuration):
@@ -611,7 +675,7 @@ def create_app(data,port=18891,**configuration):
     def bootstrap():
         active=[i for i,p in store.photos.items() if not p.get('archived')]
         return {'token':token,'application':'portraitlab-v2',
-                'version':os.environ.get('PORTRAITLAB_BUILD_VERSION','v2-research-3'),
+                'version':os.environ.get('PORTRAITLAB_BUILD_VERSION','0.8.0-dev'),
                 'storage':{'data_dir':str(store.data)},'photos':[store.public(i) for i in active],
                 'current_id':active[-1] if active else None,'tile_size':TILE,
                 'capabilities':{'native_tiles':True,'selectable_neural_candidates':True,'automatic_beauty':False,
@@ -634,6 +698,70 @@ def create_app(data,port=18891,**configuration):
         return {'categories':[{'id':i,'name':name} for i,name in [('general','通用'),('senior','长者'),('adult','成人'),('youth','少年')]],
             'presets':retouch_engine.list_presets(),'retouch_schema':retouch_engine.PARAM_SCHEMA,'defaults':defaults(),
             'lighting_presets':lighting_v2.LIGHT_PRESETS,'light_defaults':lighting_v2.DEFAULT_LIGHT}
+    @app.get('/api/develop/schema')
+    def develop_schema():
+        from experiments.portraitlab_v2 import raw_processing as raw
+        return {'schema':raw.DEVELOP_SCHEMA,'defaults':raw.DEFAULT_RECIPE,'runtime':raw.runtime_status(),
+            'raw_extensions':sorted(raw.RAW_EXTENSIONS),'formats':['png','jpeg','tiff16']}
+    @app.post('/api/photos/{identifier}/develop')
+    async def develop(identifier:str,request:Request):return store.sources.develop(identifier,await object_body(request))
+    @app.get('/api/photos/{identifier}/sample')
+    def sample(identifier:str,x:int,y:int):
+        with store.lock:p=deepcopy(store.photos[identifier])
+        if not 0<=x<p['width'] or not 0<=y<p['height']:raise ValueError('取样点超出照片。')
+        base=store.sources.array(identifier,p,linear=True,initial=True)
+        value=np.asarray(base[max(0,y-2):min(p['height'],y+3),max(0,x-2):min(p['width'],x+3)]).mean(axis=(0,1))
+        return {'sample_rgb':value.tolist(),'space':'linear-srgb','source_revision':p.get('initial_source_revision','legacy'),
+                'basis':'camera-neutral baseline','radius':2}
+    @app.get('/api/photos/{identifier}/histogram')
+    def histogram(identifier:str):
+        with store.lock:p=deepcopy(store.photos[identifier])
+        rgb=store.original(identifier,p)
+        factor=min(1,1024/max(rgb.shape[:2]))
+        if factor<1:rgb=cv2.resize(rgb,(max(1,round(rgb.shape[1]*factor)),max(1,round(rgb.shape[0]*factor))),interpolation=cv2.INTER_AREA)
+        bins=[np.bincount(rgb[...,channel].ravel(),minlength=256).tolist() for channel in range(3)]
+        return {'bins':bins,'clipping':{'black':float(np.mean(np.all(rgb==0,axis=2))*100),
+            'white':float(np.mean(np.any(rgb==255,axis=2))*100)},'source_revision':p.get('source_revision','legacy'),
+            'space':'sRGB','basis':'developed-display-proxy','message':'全图显影显示参考，非 RAW 传感器直方图。'}
+    @app.post('/api/photos/{identifier}/dodge-burn/strokes')
+    async def dodge_stroke(identifier:str,request:Request):return store.workspace.add_stroke(identifier,await object_body(request))
+    @app.get('/api/photos/{identifier}/history')
+    def history_list(identifier:str):
+        with store.lock:p=deepcopy(store.photos[identifier])
+        return {'undo':[{'index':i,'label':s.get('_edit_label','照片调整')} for i,s in enumerate(p['history'])],
+            'redo':[{'index':i,'label':s.get('_edit_label','照片调整')} for i,s in enumerate(p['redo'])],
+            'snapshots':[{k:s[k] for k in ('id','name','created_at')} for s in p.get('snapshots',[])]}
+    @app.post('/api/photos/{identifier}/snapshots')
+    async def snapshot_create(identifier:str,request:Request):
+        body=await object_body(request)
+        if set(body)-{'expected_version','name'}:raise ValueError('快照参数无效。')
+        name=body.get('name','')
+        if not isinstance(name,str) or not 1<=len(name.strip())<=80:raise ValueError('快照名称须为 1～80 个字符。')
+        with store.lock:
+            p=store.photos[identifier];store.workspace.ensure_editable(p,body.get('expected_version'))
+            snapshots=p.setdefault('snapshots',[])
+            if len(snapshots)>=30:raise ValueError('每张照片最多保留 30 个快照。')
+            entry={'id':uuid.uuid4().hex,'name':name.strip(),'created_at':datetime.now(timezone.utc).isoformat(),
+                'state':store.snapshot(p)}
+            snapshots.append(entry)
+            try:store.persist()
+            except Exception:snapshots.pop();raise
+        return store.public(identifier)
+    @app.post('/api/photos/{identifier}/snapshots/{snapshot_id}/restore')
+    async def snapshot_restore(identifier:str,snapshot_id:str,request:Request):
+        version=await expected(request)
+        with store.lock:
+            p=store.photos[identifier];store.workspace.ensure_editable(p,version)
+            entry=next((s for s in p.get('snapshots',[]) if s['id']==snapshot_id),None)
+            if entry is None:raise HTTPException(404,'快照不存在。')
+            before=deepcopy(p)
+            p['history'].append(store.snapshot(p));p['history']=p['history'][-100:];p['redo']=[]
+            p.update(deepcopy(entry['state']));p['_edit_label']='恢复快照：'+entry['name'];p['version']+=1
+            from experiments.portraitlab_v2.workspace import validate_settings
+            p['settings']=validate_settings(p['settings'],p['width'],p['height'])
+            try:store.persist()
+            except Exception:store.photos[identifier]=before;raise
+        return store.public(identifier)
     @app.post('/api/presets/apply')
     async def apply_presets(request:Request):return store.workspace.apply_batch(await object_body(request))
     @app.post('/api/presets/resolve')
@@ -685,7 +813,7 @@ def create_app(data,port=18891,**configuration):
                 with target.open('wb') as stream:
                     while chunk:=await file.read(1024*1024):
                         size+=len(chunk)
-                        if size>100*1024*1024:raise ValueError('单张照片最多100MiB。')
+                        if size>512*1024*1024:raise ValueError('单张照片最多512MiB。')
                         stream.write(chunk)
                 photos.append(await run_in_threadpool(store.import_path,target,file.filename))
             except (ValueError,OSError) as error:
@@ -736,12 +864,16 @@ def create_app(data,port=18891,**configuration):
         if not isinstance(body,dict) or set(body)-{'face_index','device'}:raise ValueError('分析参数无效。')
         return store.analyze(identifier,body.get('face_index'),body.get('device','auto'))
     @app.post('/api/photos/{identifier}/export')
-    async def export(identifier:str,request:Request):return await run_in_threadpool(store.export,identifier,await expected(request))
+    async def export(identifier:str,request:Request):
+        body=await object_body(request)
+        if set(body)-{'expected_version','format','quality'} or type(body.get('expected_version')) is not int:
+            raise ValueError('导出须携带当前照片版本，格式和 JPEG 品质。')
+        return await run_in_threadpool(store.export,identifier,body['expected_version'],body.get('format','png'),body.get('quality',95))
     @app.get('/api/exports/{name}')
     def download(name:str):
-        if Path(name).name!=name or not name.endswith('.png'):raise ValueError('文件名无效。')
+        if Path(name).name!=name or Path(name).suffix not in ('.png','.jpg','.tif'):raise ValueError('文件名无效。')
         if not (store.data/'exports'/name).is_file():raise HTTPException(404,'导出文件不存在。')
-        return FileResponse(store.data/'exports'/name,media_type='image/png',filename=name)
+        return FileResponse(store.data/'exports'/name,media_type={'.png':'image/png','.jpg':'image/jpeg','.tif':'image/tiff'}[Path(name).suffix],filename=name)
     @app.get('/api/metrics')
     def metrics():return {'tiles':store.tile_metrics,'encoded_cache_bytes':store.cache_bytes}
     @app.post('/api/shutdown')

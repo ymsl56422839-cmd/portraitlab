@@ -1,0 +1,64 @@
+RAW and high precision TIFF components
+
+The new source adapter uses unmodified rawpy 0.28.0 (MIT), LibRaw 0.22.2
+(the LGPL 2.1 option) and tifffile 2025.6.11 (BSD-3-Clause). Their terms are
+separate from PortraitLab's AGPL-3.0-only integration code. There are no new
+neural model weights in this feature. Exact wheel sources and hashes are in
+provenance.json; verbatim license texts accompany this notice.
+
+Sources:
+
+- https://github.com/letmaik/rawpy/tree/v0.28.0
+- https://github.com/LibRaw/LibRaw/tree/b93f6e45c194f5df9b02a43b1af9a54b4f41f33f
+- https://github.com/cgohlke/tifffile/tree/v2025.6.11
+
+The rawpy v0.28.0 tree pins LibRaw to the commit above and LibRaw-cmake to
+6e26c9e73677dc04f9eb236a97c6a4dc225ba7e8. Follow rawpy's README.md, setup.py
+and CI/build scripts at that exact tag for a rebuild. Initialize the required
+submodules; do not substitute arbitrary current branches. This audited wheel
+reports the GPL2 and GPL3 demosaic packs disabled and RawSpeed disabled.
+LibRaw's COPYRIGHT identifies included dcraw, DCB/FBDD, X3F and Adobe code;
+its corresponding source retains the individual notices. Optional compiled
+codecs and LittleCMS keep their own notices as recorded by the upstream build.
+
+Binary distribution and replacement boundary
+
+The development dependencies are isolated; this change does not itself publish
+a new portable binary. A future bundle must include these notices, the actual
+package license metadata, and the exact corresponding LibRaw source and build
+materials (including applicable third-party code), or satisfy another option
+expressly allowed by LGPL 2.1. A URL alone is not represented as completion of
+all binary-distribution obligations.
+
+Keep rawpy/raw_r.dll as a separately replaceable DLL next to rawpy's extension.
+An advanced user may rebuild an ABI-compatible LibRaw from the pinned source,
+back up the original DLL, replace it, and restart the application. The program
+does not reject an otherwise compatible replacement based on an original DLL
+hash. Reverse engineering needed to debug modifications of the LGPL component
+must remain permitted. Changed downstream library sources must be identified
+and supplied according to the chosen LGPL terms. Library replacement can affect
+RAW support and image results; clear the derived RAW cache after replacing it.
+
+rawpy/vcomp140.dll is a Microsoft OpenMP runtime, not MIT or LGPL. Its
+version and SHA-256 are recorded in provenance. Preserve Microsoft's applicable
+redistribution terms; the project's existing VC runtime notices (../microsoft-vc/)
+are separate. At release time reconcile this DLL with the audited app-local VC
+runtime so the final bundle has a documented, licensed source for every copy.
+Do not copy arbitrary system DLLs or silently discard their notices.
+
+Functional scope
+
+LibRaw develops supported files to 16-bit linear sRGB, then PortraitLab uses a
+float32 linear sRGB working image bounded to 0–1. The original remains untouched.
+PNG/JPEG exports are 8-bit; TIFF exports are real 16-bit RGB with an sRGB ICC
+profile. This is not an unlimited-range scene HDR pipeline. Export clips
+finite positive highlights above 1 to the output range. High precision imported
+RGB matrix/shaper ICC profiles are converted with float math; unsupported LUT
+profiles are explicitly rejected instead of silently reducing the source to
+8-bit. Untagged raster input is assumed sRGB.
+
+Camera/automatic white balance uses LibRaw. Custom color temperature uses a
+daylight-coefficient approximation, without a camera-specific dual-illuminant
+DCP profile. The eyedropper samples the camera-white-balance, neutral-development
+baseline, not an already color-adjusted frame. No claim of darktable/RawTherapee
+quality, universal camera support or recovered clipped sensor detail is made.

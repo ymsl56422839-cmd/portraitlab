@@ -1,0 +1,74 @@
+{
+  "reviewed_on": "2026-12-11",
+  "development_only": true,
+  "dependencies": {
+    "tifffile": {
+      "version": "2025.6.11",
+      "url": "https://files.pythonhosted.org/packages/3a/d8/1ba8f32bfc9cb69e37edeca93738e883f478fbe84ae401f72c0d8d507841/tifffile-2025.6.11-py3-none-any.whl",
+      "sha256": "32effb78b10b3a283eb92d4ebf844ae7e93e151458b0412f38518b4e6d2d7542"
+    },
+    "rawpy": {
+      "version": "0.28.0",
+      "filename": "rawpy-0.28.0-cp312-cp312-win_amd64.whl",
+      "size": 923183,
+      "upload_time": "2026-10-31T19:48:33.628042Z",
+      "sha256": "52174204641ef54bb5ad139d0a7032e72f71e256ed85b1de4c8853116fe23eb4",
+      "url": "https://files.pythonhosted.org/packages/9f/84/7437ca1589909a78831ab94c6501e257077e62da95ed2fdffbf84e01f1eb/rawpy-0.28.0-cp312-cp312-win_amd64.whl"
+    }
+  },
+  "rawpy_source": {
+    "tag": "v0.28.0",
+    "url": "https://files.pythonhosted.org/packages/84/17/d9b34cdf64b1377e4f9d070375674276a5f68954741849592eda81c67557/rawpy-0.28.0.tar.gz",
+    "sha256": "3176c865b786dfec4e54251759f98e5a00733035f1f256e8c09909c59b5353d2",
+    "license": "MIT"
+  },
+  "libraw": {
+    "runtime_version": "0.22.2",
+    "submodule_commit_at_rawpy_v0.28.0": "b93f6e45c194f5df9b02a43b1af9a54b4f41f33f",
+    "source": "https://github.com/LibRaw/LibRaw/tree/b93f6e45c194f5df9b02a43b1af9a54b4f41f33f",
+    "cmake_submodule_commit": "6e26c9e73677dc04f9eb236a97c6a4dc225ba7e8",
+    "license_option_selected": "LGPL-2.1",
+    "flags": {
+      "DNGLOSSYCODEC": true,
+      "DNGDEFLATECODEC": true,
+      "OPENMP": true,
+      "LCMS": true,
+      "REDCINECODEC": true,
+      "RAWSPEED": false,
+      "DEMOSAIC_PACK_GPL2": false,
+      "DEMOSAIC_PACK_GPL3": false,
+      "X3FTOOLS": true,
+      "6BY9RPI": true
+    },
+    "dll": "rawpy/raw_r.dll",
+    "sha256": "a3fd9dbe6a86d4e069e897026242b8e1abb5636d7ba651612a9631c92022053d",
+    "copyright_url": "https://raw.githubusercontent.com/LibRaw/LibRaw/b93f6e45c194f5df9b02a43b1af9a54b4f41f33f/COPYRIGHT"
+  },
+  "microsoft_openmp": {
+    "dll": "rawpy/vcomp140.dll",
+    "version": "14.44.35211.0",
+    "sha256": "55aba23cdcd6484fbb06f4155b8ca75adfce7a881f10afd0c49457165e677164",
+    "origin": "unmodified file in the hash-verified rawpy wheel",
+    "license": "Microsoft Visual C++ runtime redistribution terms; not rawpy MIT",
+    "release_action": "Reconcile with documented app-local VC runtime and preserve actual applicable notices before binary redistribution"
+  },
+  "license_files": [
+    {
+      "file": "LibRaw-COPYRIGHT.txt",
+      "sha256": "574c88f5dd59414cfc896293a63defbc2d525a418ed413d7ab7dcc43cf79c509"
+    },
+    {
+      "file": "LibRaw-LGPL-2.1.txt",
+      "sha256": "90629b9cbfd2b66ce27a78bbc8c9a302e66f57c0067e1205a4943ae9c2ab0311"
+    },
+    {
+      "file": "rawpy-MIT.txt",
+      "sha256": "d8bca797bbaab143cf2986c0285118db81aff769f500e9af0c2a5bb74407e9f3"
+    },
+    {
+      "file": "tifffile-BSD-3-Clause.txt",
+      "sha256": "c309a8540535da0e25ae5f60097d939551c8fcad7465c584353f151ac6a954e3"
+    }
+  ],
+  "test_images": "Private work directory only; CC BY-NC-SA 4.0 rawsamples.ch samples via rawpy test README. Not included in source or binary distributions."
+}

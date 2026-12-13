@@ -285,7 +285,7 @@ internal sealed class Launcher : Form
                 page.Controls.Add(new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, WordWrap = true,
                     Dock = DockStyle.Fill, Text = term.text, Font = new Font("Segoe UI", 9) }); tabs.TabPages.Add(page);
             }
-            string notices = Path.Combine(root, "Licenses", "THIRD_PARTY_NOTICES.md");
+            string notices = Path.Combine(root, "Licenses", "THIRD_PARTY_NOTICES.txt");
             if (File.Exists(notices)) {
                 var page = new TabPage("开源来源");
                 page.Controls.Add(new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, WordWrap = true,
@@ -306,7 +306,7 @@ internal sealed class Launcher : Form
         }
         if (!review) {
             var consent = new Dictionary<string, object> { { "accepted", true }, { "fingerprint", fingerprint },
-                { "accepted_at", DateTimeOffset.Now.ToString("o") }, { "application_version", "0.7.0" }, { "components", records } };
+                { "accepted_at", DateTimeOffset.Now.ToString("o") }, { "application_version", "0.8.0-dev" }, { "components", records } };
             File.WriteAllText(receipt, Encode(consent), new UTF8Encoding(false));
         }
         return true;
@@ -361,7 +361,9 @@ internal sealed class Launcher : Form
         info.EnvironmentVariables["PORTRAITLAB_CACHE"] = cacheDir;
         info.EnvironmentVariables["PORTRAITLAB_WORK"] = cacheDir; info.EnvironmentVariables["PORTRAITLAB_PORT"] = port.ToString();
         if (String.IsNullOrWhiteSpace(info.EnvironmentVariables["PORTRAITLAB_AI_PYTHON"])) info.EnvironmentVariables["PORTRAITLAB_AI_PYTHON"] = Path.Combine(root, "AI", "python.exe");
-        info.EnvironmentVariables["PORTRAITLAB_BUILD_VERSION"] = "0.7.0";
+        info.EnvironmentVariables["PORTRAITLAB_BUILD_VERSION"] = "0.8.0-dev";
+        string rawComponents = Path.Combine(root, "components", "raw");
+        if (Directory.Exists(rawComponents)) info.EnvironmentVariables["PORTRAITLAB_RAW_DEPENDENCIES"] = rawComponents;
         var dirs = new Dictionary<string, string> { { "PIP_CACHE_DIR", "pip" }, { "MPLCONFIGDIR", "matplotlib" }, { "HF_HOME", "huggingface" }, { "TORCH_HOME", "torch" }, { "CUDA_CACHE_PATH", "cuda" }, { "TORCH_EXTENSIONS_DIR", "torch-extensions" }, { "TORCHINDUCTOR_CACHE_DIR", "torch-inductor" }, { "TRITON_CACHE_DIR", "triton" }, { "XDG_CACHE_HOME", "xdg" }, { "UV_CACHE_DIR", "uv" } };
         foreach (var pair in dirs) info.EnvironmentVariables[pair.Key] = PortablePaths.DirectoryPath(Path.Combine(cacheDir, pair.Value));
         info.EnvironmentVariables["HF_HUB_DISABLE_TELEMETRY"] = "1"; info.EnvironmentVariables["DO_NOT_TRACK"] = "1";
@@ -403,7 +405,7 @@ internal sealed class Launcher : Form
         url = "http://127.0.0.1:" + port;
         if (existing != null) { ownBackend = false; MarkReady(existing); Log("连接已有服务；关闭本窗口不会停止该服务。"); return; }
         if (childJob != null) childJob.Dispose(); childJob = new ChildJob();
-        string arguments = "-I -B -X utf8 -m experiments.portraitlab_v2.server --port " + port + " --data " + Quote(dataDir) +
+        string arguments = "-I -B -X utf8 " + Quote(Path.Combine(appDir, "experiments", "portraitlab_v2", "server.py")) + " --port " + port + " --data " + Quote(dataDir) +
             " --analysis-models " + Quote(Path.Combine(root, "Data", "models", "analysis")) +
             " --ai-python " + Quote(Path.Combine(root, "AI", "python.exe")) +
             " --neural-models " + Quote(Path.Combine(root, "Data", "models", "neural")) +
@@ -569,7 +571,8 @@ internal sealed class Launcher : Form
             !Uri.TryCreate(e.DownloadOperation.Uri, UriKind.Absolute, out uri) ||
             !uri.AbsolutePath.StartsWith("/api/exports/", StringComparison.Ordinal)) return;
         string filename = Uri.UnescapeDataString(uri.Segments[uri.Segments.Length - 1]);
-        if (Path.GetFileName(filename) != filename || !filename.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) return;
+        string extension = Path.GetExtension(filename).ToLowerInvariant();
+        if (Path.GetFileName(filename) != filename || (extension != ".png" && extension != ".jpg" && extension != ".tif")) return;
         using (CoreWebView2Deferral deferral = e.GetDeferral()) {
             try {
                 // Leave the WebView2 callback before entering a modal dialog;
@@ -577,8 +580,9 @@ internal sealed class Launcher : Form
                 await Task.Yield();
                 if (closeRequested || IsDisposed) return;
                 using (SaveFileDialog dialog = new SaveFileDialog()) {
-                    dialog.Title = "保存处理结果"; dialog.Filter = "PNG 图像 (*.png)|*.png";
-                    dialog.DefaultExt = "png"; dialog.AddExtension = true; dialog.OverwritePrompt = true;
+                    dialog.Title = "保存处理结果";
+                    dialog.Filter = extension == ".tif" ? "16 位 TIFF 图像 (*.tif)|*.tif" : extension == ".jpg" ? "JPEG 图像 (*.jpg)|*.jpg" : "PNG 图像 (*.png)|*.png";
+                    dialog.DefaultExt = extension.Substring(1); dialog.AddExtension = true; dialog.OverwritePrompt = true;
                     dialog.FileName = filename; dialog.InitialDirectory = PortablePaths.DirectoryPath(Path.Combine(root, "Exports"));
                     if (dialog.ShowDialog(this) != DialogResult.OK) return;
                     string selected = PortablePaths.Check(dialog.FileName);
@@ -614,12 +618,42 @@ internal sealed class Launcher : Form
             }
         } catch (Exception exc) { Log("忽略不支持的界面消息：" + exc.GetType().Name); }
     }
+    string ChooseDraftOnExit() {
+        using (Form dialog = new Form()) {
+            dialog.Text = "尚有未保留调整";
+            dialog.ClientSize = new Size(520, 165); dialog.Font = Font;
+            dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
+            dialog.StartPosition = FormStartPosition.CenterParent;
+            dialog.MinimizeBox = false; dialog.MaximizeBox = false;
+            var text = new Label { Text = "当前照片还有草稿。请选择保留调整、放弃本次草稿，或返回继续编辑。", AutoSize = false,
+                Bounds = new Rectangle(20, 20, 480, 65) };
+            var keep = new Button { Text = "保留调整并退出", Bounds = new Rectangle(18, 105, 156, 36), DialogResult = DialogResult.Yes };
+            var discard = new Button { Text = "放弃草稿并退出", Bounds = new Rectangle(183, 105, 156, 36), DialogResult = DialogResult.No };
+            var cancel = new Button { Text = "返回编辑", Bounds = new Rectangle(348, 105, 150, 36), DialogResult = DialogResult.Cancel };
+            dialog.Controls.AddRange(new Control[] { text, keep, discard, cancel });
+            dialog.AcceptButton = cancel; dialog.CancelButton = cancel;
+            DialogResult choice = dialog.ShowDialog(this);
+            return choice == DialogResult.Yes ? "retain" : choice == DialogResult.No ? "discard" : null;
+        }
+    }
     async Task<bool> FlushInterface() {
         if (!initializedBrowser || webView == null || webView.CoreWebView2 == null || !DesktopSecurity.LocalOrigin(webView.CoreWebView2.Source, port)) return true;
+        string draftAction = "";
+        if (!hiddenSmoke) {
+            try {
+                var state = Decode(await webView.CoreWebView2.ExecuteScriptAsync("window.portraitlabQuitState?window.portraitlabQuitState():({draft:false,unsettled:true})"));
+                if (state.ContainsKey("draft") && state["draft"] is bool && (bool)state["draft"] &&
+                    state.ContainsKey("unsettled") && state["unsettled"] is bool && !(bool)state["unsettled"]) {
+                    draftAction = ChooseDraftOnExit();
+                    if (draftAction == null) return false;
+                }
+            } catch (Exception exc) { Log("读取退出状态：" + exc.Message); }
+        }
         quitNonce = Guid.NewGuid().ToString("N");
         quitResult = new TaskCompletionSource<string>();
         string nonce = Encode(quitNonce);
-        string code = "(async function(){try{if(typeof window.portraitlabPrepareToQuit!=='function')throw new Error('界面尚未就绪，请稍后再退出。');await window.portraitlabPrepareToQuit();window.chrome.webview.postMessage({type:'quitReady',nonce:" + nonce + ",ok:true});}catch(e){window.chrome.webview.postMessage({type:'quitReady',nonce:" + nonce + ",ok:false,message:String(e&&e.message||e)});}})();";
+        string resolveDraft = draftAction.Length == 0 ? "" : "await window.portraitlabResolveQuitDraft(" + Encode(draftAction) + ");";
+        string code = "(async function(){try{if(typeof window.portraitlabPrepareToQuit!=='function')throw new Error('界面尚未就绪，请稍后再退出。');" + resolveDraft + "await window.portraitlabPrepareToQuit();window.chrome.webview.postMessage({type:'quitReady',nonce:" + nonce + ",ok:true});}catch(e){window.chrome.webview.postMessage({type:'quitReady',nonce:" + nonce + ",ok:false,message:String(e&&e.message||e)});}})();";
         try {
             await webView.CoreWebView2.ExecuteScriptAsync(code);
             Task completed = await Task.WhenAny(quitResult.Task, Task.Delay(20000));

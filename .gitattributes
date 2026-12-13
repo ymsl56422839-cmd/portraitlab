@@ -2,3 +2,9 @@
 licenses/** -text
 LICENSE -text
 portraitlab/vendor/rapidretouch_engine/COPYING -text
+# Preserve upstream license line endings and spaces verified by the RAW hashes.
+licenses/raw/LibRaw-COPYRIGHT.txt -whitespace
+licenses/raw/LibRaw-LGPL-2.1.txt -whitespace
+licenses/raw/rawpy-MIT.txt whitespace=cr-at-eol
+licenses/raw/tifffile-BSD-3-Clause.txt whitespace=cr-at-eol
+licenses/**/provenance.json whitespace=cr-at-eol

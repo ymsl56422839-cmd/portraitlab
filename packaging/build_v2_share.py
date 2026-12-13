@@ -9,6 +9,7 @@ from __future__ import annotations
 import sys
 sys.dont_write_bytecode = True
 import argparse
+import base64
 from dataclasses import dataclass
 import hashlib
 import importlib.metadata
@@ -21,11 +22,19 @@ import zipfile
 
 PROJECT = Path(__file__).resolve().parents[1]
 MANIFEST = "distribution-manifest.json"
-VERSION = "0.7.0"
+VERSION = "0.8.0-dev"
 CORE_MODULES = ("__init__", "engine", "face_shape", "lighting", "lighting_geometry")
 V2_MODULES = ("__init__", "geometry_v2", "lighting_v2", "manual_repair", "model_catalog",
               "neural_candidate", "persistent_worker", "render_proxy", "retouch_engine",
-              "server", "skin_model", "workspace")
+              "server", "skin_model", "workspace", "source_manager", "raw_processing",
+              "raw_worker", "dodge_burn")
+RAW_COMPONENT_PATH = "components/raw"
+RAW_PACKAGE_VERSIONS = {"rawpy": "0.28.0", "tifffile": "2025.6.11"}
+RAW_REQUIRED_FILES = ("rawpy/__init__.py", "rawpy/_rawpy.cp312-win_amd64.pyd",
+                      "rawpy/raw_r.dll", "rawpy/vcomp140.dll", "tifffile/__init__.py",
+                      "tifffile/tifffile.py")
+RAW_LICENSE_FILES = ("rawpy-MIT.txt", "tifffile-BSD-3-Clause.txt", "LibRaw-LGPL-2.1.txt",
+                     "LibRaw-COPYRIGHT.txt", "NOTICE.txt", "provenance.json")
 RUNTIME_PACKAGES = frozenset("""absl-py annotated-doc annotated-types anyio attrs certifi cffi
 click colorama contourpy cycler fastapi flatbuffers fonttools h11 httpcore httpx idna jax
 jaxlib kiwisolver matplotlib mediapipe ml-dtypes numpy opencv-contrib-python opentelemetry-api
@@ -44,7 +53,7 @@ select.pyd sqlite3.dll unicodedata.pyd vcruntime140_1.dll vcruntime140.dll winso
 LAUNCHER_FILES = ("PortraitLab.exe", "Microsoft.Web.WebView2.Core.dll",
                   "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll")
 REQUIRED_TERMS = ("WebView2Runtime/LICENSE.txt", "MicrosoftVC/LICENSE.txt",
-                  "NVIDIA/CUDA-12.8-EULA.txt", "NVIDIA/cuDNN-9.7-License.txt", "THIRD_PARTY_NOTICES.md")
+                  "NVIDIA/CUDA-12.8-EULA.txt", "NVIDIA/cuDNN-9.7-License.txt", "THIRD_PARTY_NOTICES.txt")
 MODEL_FILES = (
     ("analysis", "face_landmarker/face_landmarker.task", "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"),
     ("analysis", "selfie_multiclass/selfie_multiclass_256x256.tflite", "c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0"),
@@ -207,6 +216,65 @@ def runtime_entries(plan, donor, component, allowed, vc_runtime=None):
         raise ValueError("Missing runtime distributions: " + ", ".join(sorted(missing)))
 
 
+def raw_entries(plan, root):
+    """Collect only reviewed RAW distributions, preserving replaceable LibRaw DLLs.
+
+    RECORD verifies file integrity; this does not substitute for checking actual
+    wheel provenance, license obligations, or loading DLLs in a release smoke test.
+    NumPy remains in the core runtime, never shadowed by a second RAW copy.
+    """
+    if root is None:
+        raise ValueError("RAW-enabled share builds require --raw-components")
+    root = Path(root).resolve()
+    found, included = set(), set()
+    for dist in importlib.metadata.distributions(path=[str(root)]):
+        name = re.sub(r"[-_.]+", "-", dist.metadata["Name"]).lower()
+        if name not in RAW_PACKAGE_VERSIONS:
+            continue
+        if name in found:
+            raise ValueError("Duplicate RAW distribution: " + name)
+        if dist.version != RAW_PACKAGE_VERSIONS[name]:
+            raise ValueError("Unreviewed RAW distribution version: " + name + " " + dist.version)
+        wheel = dist.read_text("WHEEL") or ""
+        expected_tag = "cp312-cp312-win_amd64" if name == "rawpy" else "py3-none-any"
+        if not re.search(r"^Tag:\s*" + re.escape(expected_tag) + r"\s*$", wheel, re.M):
+            raise ValueError("RAW distribution has incompatible Python/platform tag: " + name)
+        if not dist.files:
+            raise ValueError("RAW distribution has no RECORD: " + name)
+        found.add(name)
+        for item in dist.files:
+            relative = str(item).replace("\\", "/")
+            if relative.startswith("../") or excluded(relative) or relative.endswith(".pth"):
+                continue
+            relative = relative_name(relative)
+            if not (relative.startswith(name + "/") or relative.startswith(name + "-" + dist.version + ".dist-info/")):
+                raise ValueError("Unexpected RAW distribution payload: " + relative)
+            path = safe_source(root, relative)
+            expected = None
+            if item.hash is not None:
+                if item.hash.mode != "sha256":
+                    raise ValueError("RAW RECORD must use SHA256: " + relative)
+                try:
+                    decoded = base64.b64decode(item.hash.value + "=", altchars=b"-_", validate=True)
+                except ValueError as error:
+                    raise ValueError("Invalid RAW RECORD hash: " + relative) from error
+                if len(decoded) != 32:
+                    raise ValueError("Invalid RAW RECORD hash: " + relative)
+                expected = decoded.hex()
+                if sha256(path) != expected or (item.size is not None and path.stat().st_size != item.size):
+                    raise ValueError("RAW RECORD checksum mismatch: " + relative)
+            elif not relative.endswith(".dist-info/RECORD"):
+                raise ValueError("RAW RECORD has no checksum: " + relative)
+            plan.add(root, relative, RAW_COMPONENT_PATH + "/" + relative, "raw", expected)
+            included.add(relative)
+    missing = set(RAW_PACKAGE_VERSIONS) - found
+    if missing:
+        raise ValueError("Missing RAW runtime distributions: " + ", ".join(sorted(missing)))
+    for relative in RAW_REQUIRED_FILES:
+        if relative not in included:
+            raise ValueError("Missing required RAW runtime component: " + relative)
+
+
 def source_entries(plan, repo):
     repo = Path(repo)
     for module in CORE_MODULES:
@@ -227,10 +295,15 @@ def source_entries(plan, repo):
     plan.add(repo, "LICENSE", "app/LICENSE", "licenses")
     for name in ("LICENSE.txt", "NOTICE.txt"):
         plan.add(repo, "licenses/webview2/" + name, "app/licenses/webview2/" + name, "licenses")
+    for name in RAW_LICENSE_FILES:
+        safe_source(repo, "licenses/raw/" + name)
+    plan.tree(repo / "licenses/raw", "Licenses/RAW", "licenses")
 
 
 def make_plan(args):
     plan = Plan()
+    if getattr(args, "raw_components", None) is None:
+        raise ValueError("RAW-enabled share builds require --raw-components")
     version_source = (args.repo / "portraitlab/__init__.py").read_text(encoding="utf-8")
     if not re.search(r'^__version__\s*=\s*"' + re.escape(VERSION) + r'"\s*$', version_source, re.M):
         raise ValueError("Application and distribution versions differ")
@@ -239,6 +312,7 @@ def make_plan(args):
         raise ValueError("Offline share releases require --vc-runtime-root")
     runtime_entries(plan, args.donor / "runtime", "runtime", RUNTIME_PACKAGES, args.vc_runtime_root)
     runtime_entries(plan, args.donor / "AI", "AI", AI_PACKAGES, args.vc_runtime_root)
+    raw_entries(plan, args.raw_components)
     for group, relative, digest in MODEL_FILES:
         root = args.analysis_models if group == "analysis" else args.neural_models
         plan.add(root, relative, f"Data/models/{group}/{relative}", "models", digest)
@@ -297,6 +371,9 @@ def write_build(plan, destination, progress=None):
     manifest = {"schema": 1, "version": VERSION, "platform": "windows-x86_64", "offline_models": True,
                 "mutable_directories": ["Cache", "Data/photos", "Data/cache", "Data/exports", "Data/uploads", "Data/logs", "Exports"],
                 "mutable_files": ["Data/state.json"], "files": records}
+    if any(entry.component == "raw" for entry in plan.entries.values()):
+        manifest["raw_components"] = {"path": RAW_COMPONENT_PATH, "packages": RAW_PACKAGE_VERSIONS,
+                                      "working_bits": 32, "tiff_export_bits": 16}
     checked_output(destination / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return {**plan.summary(), "manifest_sha256": sha256(destination / MANIFEST)}
 
@@ -313,6 +390,26 @@ def verify(directory, *, pristine=True):
         path = safe_source(directory, relative)
         if path.stat().st_size != item["bytes"] or sha256(path) != item["sha256"]:
             raise ValueError("Payload checksum mismatch: " + relative)
+    raw = manifest.get("raw_components")
+    # A declared RAW payload must retain its source adapter, native decoder,
+    # TIFF implementation, package metadata and notices at the launcher's path.
+    if raw is not None:
+        if raw != {"path": RAW_COMPONENT_PATH, "packages": RAW_PACKAGE_VERSIONS,
+                   "working_bits": 32, "tiff_export_bits": 16}:
+            raise ValueError("RAW component contract differs from the launcher/runtime layout")
+        required = [RAW_COMPONENT_PATH + "/" + name for name in RAW_REQUIRED_FILES]
+        required += ["Licenses/RAW/" + name for name in RAW_LICENSE_FILES]
+        required += ["app/experiments/portraitlab_v2/" + name + ".py" for name in
+                     ("source_manager", "raw_processing", "raw_worker", "dodge_burn")]
+        for name, version in RAW_PACKAGE_VERSIONS.items():
+            required.extend(RAW_COMPONENT_PATH + "/" + name + "-" + version + ".dist-info/" + file
+                            for file in ("METADATA", "WHEEL", "RECORD"))
+        for relative in required:
+            if relative.casefold() not in expected:
+                raise ValueError("Missing declared RAW payload: " + relative)
+    elif any(item["component"] == "raw" or item["path"] == "app/experiments/portraitlab_v2/raw_processing.py"
+             for item in manifest["files"]):
+        raise ValueError("RAW payload is missing its runtime-path contract")
     for path in directory.rglob("*"):
         if path.is_file():
             relative = path.relative_to(directory).as_posix()
@@ -376,7 +473,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("build")
     build.add_argument("--repo", type=Path, default=PROJECT)
-    for name in ("donor", "analysis-models", "neural-models", "vendor", "launcher-dir", "licenses", "readme", "destination"):
+    for name in ("donor", "analysis-models", "neural-models", "vendor", "launcher-dir", "licenses", "readme", "destination", "raw-components"):
         build.add_argument("--" + name, type=Path, required=True)
     build.add_argument("--webview2-root", "--webview2", dest="webview2", type=Path, required=True)
     build.add_argument("--vc-runtime-root", type=Path)

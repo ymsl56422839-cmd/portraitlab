@@ -49,7 +49,7 @@ texts and model cards accompany it and control their respective components.
    Model license: Apache License, Version 2.0, explicitly declared in the
    official model card fetched at the same fixed revision. Exact download
    URLs, hashes and the original card appear in modelscope/provenance.json
-   and modelscope/MODEL-CARD.md.
+   and modelscope/MODEL-CARD.txt.
    Network implementation: https://github.com/modelscope/modelscope
    Commit: 34844f9977a33f541cb5d8959c40a57cd6155b3b
    Code license: Apache-2.0; complete text in modelscope/Apache-2.0.txt.

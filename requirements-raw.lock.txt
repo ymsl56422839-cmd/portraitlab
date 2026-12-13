@@ -1,0 +1,8 @@
+# Optional RAW IO dependencies, audited Windows x64 / CPython 3.12 wheels.
+# Base environment already provides NumPy 1.26.4, Pillow and OpenCV.
+# Install with: python -m pip install --no-deps --require-hashes -r requirements-raw.lock.txt
+# Other Python/platform combinations require separately verified wheel hashes.
+rawpy==0.28.0 \
+    --hash=sha256:52174204641ef54bb5ad139d0a7032e72f71e256ed85b1de4c8853116fe23eb4
+tifffile==2025.6.11 \
+    --hash=sha256:32effb78b10b3a283eb92d4ebf844ae7e93e151458b0412f38518b4e6d2d7542

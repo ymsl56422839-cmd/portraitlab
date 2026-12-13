@@ -1,3 +1,3 @@
 """PortraitLab: local portrait processing with explicit, reproducible controls."""
 
-__version__ = "0.7.0"
+__version__ = "0.8.0-dev"

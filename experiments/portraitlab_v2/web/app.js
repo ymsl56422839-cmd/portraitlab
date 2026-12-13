@@ -20,16 +20,17 @@
   const editable = () => !!photo() && !busy() && !state.historyPending && photo().analysis?.status!=='running' && (workspace()?.canUseCommittedActions()??true);
   const hasDraft = () => state.draftStrokes.length>0;
   const drawing = () => Object.values(panes).some(p=>p.brushDrag)||!!workspace()?.isDrawing();
-  const canMark = () => editable()&&!state.mutating&&!state.dirty&&(workspace()?.manualAvailable()??true);
+  const canMark = () => editable()&&!state.pendingTiles&&!state.tileErrors&&!state.mutating&&!state.dirty&&(workspace()?.manualAvailable()??true);
   const tileCache = new Map(), tileQueue=[];
   let activeLoads=0,usedTiles=new Set(),thumbnailCanvases=[];
-  const tileKey = (p,layer,level,x,y,quality) => `${p.id}|${layer}|${layer==='original'?0:layer==='preview'?p.version+':'+p.draft?.id:p.version}|${quality}|${level}|${x}|${y}`;
-  const currentTile = item => item.photoId===state.current&&(item.layer==='original'||item.version===photo()?.version)&&(item.layer!=='preview'||item.draftId===photo()?.draft?.id);
+  const previewLayer = layer => layer==='preview'||layer==='preview_gray';
+  const tileKey = (p,layer,level,x,y,quality) => `${p.id}|${layer}|${layer==='original'?p.initial_source_revision||0:previewLayer(layer)?p.version+':'+p.draft?.id:p.version}|${quality}|${level}|${x}|${y}`;
+  const currentTile = item => item.photoId===state.current&&(item.layer==='original'||item.version===photo()?.version)&&(!previewLayer(item.layer)||item.draftId===photo()?.draft?.id);
   function requestTile(p,layer,level,x,y){
     const quality=layer==='original'?'native':workspace()?.tileQuality(level)||'native',key=tileKey(p,layer,level,x,y,quality);let item=tileCache.get(key);
     if(item){item.used=performance.now();return item;}
     item={key,photoId:p.id,layer,version:p.version,draftId:p.draft?.id,state:'queued',image:null,used:performance.now(),
-      url:`/api/photos/${encodeURIComponent(p.id)}/tiles/${layer}/${level}/${x}/${y}.png?v=${layer==='original'?0:p.version}&quality=${quality}${layer==='preview'?'&draft='+encodeURIComponent(p.draft.id):''}`};
+      url:`/api/photos/${encodeURIComponent(p.id)}/tiles/${layer}/${level}/${x}/${y}.png?v=${layer==='original'?p.initial_source_revision||0:p.version}&quality=${quality}${previewLayer(layer)?'&draft='+encodeURIComponent(p.draft.id):''}`};
     tileCache.set(key,item);tileQueue.push(item);pumpTiles();return item;
   }
   function pumpTiles(){
@@ -104,18 +105,42 @@
     }ctx.restore();
   }
   function drawPane(pane){
-    const p=photo(),s=viewportSize(pane),dpr=Math.min(2,window.devicePixelRatio||1),canvas=pane.canvas;
-    const w=Math.round(s.width*dpr),h=Math.round(s.height*dpr);
-    if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
-    const ctx=canvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.fillStyle='#16181b';ctx.fillRect(0,0,s.width,s.height);
-    if(!p)return {pending:0,errors:0};
-    const level=levelFor(p),resultLayer=p.draft?'preview':'result',layers=pane.mode==='compare'?[['original',0,s.width*pane.split],[resultLayer,s.width*pane.split,s.width]]:[[pane.mode==='result'?resultLayer:pane.mode,0,s.width]];
-    let pending=0,errors=0,previewTiles=0;
-    for(const [layer,left,right] of layers){const r=drawLayer(ctx,pane,p,layer,level,left,right);pending+=r.pending;errors+=r.errors;if(layer==='preview')previewTiles+=r.tiles;}
+    const p=photo(),size=viewportSize(pane),dpr=Math.min(2,window.devicePixelRatio||1),canvas=pane.canvas;
+    const width=Math.round(size.width*dpr),height=Math.round(size.height*dpr);
+    if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height;}
+    const ctx=canvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.fillStyle='#16181b';ctx.fillRect(0,0,size.width,size.height);
+    if(!p){pane.displayFrames=null;pane.displayPhoto=null;return {pending:0,errors:0};}
+    // Keep one full viewport frame per source, so split comparison can be moved or
+    // zoomed while its replacement tiles load. A frame never crosses photos.
+    if(pane.displayPhoto!==p.id){pane.displayPhoto=p.id;pane.displayFrames={};pane.scratchFrames={};}
+    const level=levelFor(p),resultLayer=p.draft?'preview':'result';
+    const layers=pane.mode==='compare'?[['original',0,size.width*pane.split],[resultLayer,size.width*pane.split,size.width]]:[[pane.mode==='result'?resultLayer:pane.mode,0,size.width]];
+    const t=transform(pane),newFrames=[];let pending=0,errors=0,previewTiles=0;
+    for(const [layer,left,right]of layers){
+      const slot=layer==='original'?'original':'processed',displayLayer=workspace()?.observationLayer?.(layer)||layer,filter=workspace()?.observationFilter?.(layer)||'none';
+      let scratch=pane.scratchFrames[slot];if(!scratch)scratch=pane.scratchFrames[slot]=document.createElement('canvas');
+      if(scratch.width!==width||scratch.height!==height){scratch.width=width;scratch.height=height;}
+      const out=scratch.getContext('2d');out.setTransform(dpr,0,0,dpr,0,0);out.filter='none';out.clearRect(0,0,size.width,size.height);out.filter=filter;
+      const result=drawLayer(out,pane,p,displayLayer,level,0,size.width);out.filter='none';
+      pending+=result.pending;errors+=result.errors;if(layer==='preview')previewTiles+=result.tiles;
+      newFrames.push({slot,layer,left,right,scratch,filter,displayLayer});
+    }
+    if(!pending&&!errors){
+      for(const item of newFrames){let frame=pane.displayFrames[item.slot];if(!frame)frame={canvas:document.createElement('canvas')};if(frame.canvas.width!==width||frame.canvas.height!==height){frame.canvas.width=width;frame.canvas.height=height;}const out=frame.canvas.getContext('2d');out.setTransform(1,0,0,1,0,0);out.clearRect(0,0,width,height);out.drawImage(item.scratch,0,0);Object.assign(frame,{photoId:p.id,left:t.left,top:t.top,width:size.width,height:size.height,zoom:state.zoom,version:p.version,draft:p.draft?.id||'',displayLayer:item.displayLayer,filter:item.filter});pane.displayFrames[item.slot]=frame;}
+    }
+    let retained=false;
+    for(const item of newFrames){
+      const frame=pane.displayFrames[item.slot]||pane.displayFrames.processed||pane.displayFrames.original;if(!frame||frame.photoId!==p.id)continue;
+      const scale=state.zoom/frame.zoom,left=t.left-frame.left*scale,top=t.top-frame.top*scale;
+      ctx.save();ctx.beginPath();ctx.rect(item.left,0,Math.max(0,item.right-item.left),size.height);ctx.clip();ctx.imageSmoothingEnabled=true;ctx.drawImage(frame.canvas,left,top,frame.width*scale,frame.height*scale);ctx.restore();if(pending||errors)retained=true;
+    }
     const interactive=pane.mode!=='original'&&workspace()?.tileQuality(level)==='interactive';
-    drawMarkers(ctx,pane);drawDrafts(ctx,pane);workspace()?.drawOverlay(ctx,pane);pane.element.querySelector('.pane-loading').hidden=!pending&&!interactive;
-    pane.element.querySelector('.pane-loading').textContent=errors?'部分图块加载失败':interactive?(pending?'正在加载交互预览…':'交互预览 · 松开后细化'):p.draft?'正在细化原尺寸画面…':'加载原尺寸细节…';
-    canvas.dataset.level=String(level);canvas.dataset.zoom=String(state.zoom);canvas.dataset.version=String(p.version);canvas.dataset.preview=p.draft?.id||'';canvas.dataset.mode=pane.mode;canvas.dataset.previewTiles=String(previewTiles);canvas.dataset.quality=workspace()?.tileQuality(level)||'native';
+    // An old frame is visual continuity only. Its geometry is never a writable
+    // or retainable new preview, and overlays wait for the matching image.
+    if(!pending&&!errors){drawMarkers(ctx,pane);drawDrafts(ctx,pane);workspace()?.drawOverlay(ctx,pane);}
+    const loading=pane.element.querySelector('.pane-loading');loading.hidden=!pending&&!interactive&&!errors;
+    loading.textContent=errors?'图块加载失败 · 暂留上一画面':pending?(retained?'正在更新细节 · 暂留上一画面':'正在载入照片…'):interactive?'交互预览 · 松开后细化':'加载原尺寸细节…';
+    canvas.dataset.level=String(level);canvas.dataset.zoom=String(state.zoom);canvas.dataset.displayPending=String(!!pending||!!errors);canvas.dataset.version=pending||errors?'':String(p.version);canvas.dataset.preview=pending||errors?'':p.draft?.id||'';canvas.dataset.mode=pending||errors?'':pane.mode;canvas.dataset.previewTiles=String(pending||errors?0:previewTiles);canvas.dataset.quality=pending||errors?'pending':workspace()?.tileQuality(level)||'native';
     return {pending,errors};
   }
   function drawThumbs(){
@@ -183,7 +208,7 @@
   function merge(updated){
     const i=state.photos.findIndex(p=>p.id===updated.id);
     if(i<0)state.photos.push(updated);else state.photos[i]={...state.photos[i],...updated};
-    for(const [key,item] of tileCache)if(item.photoId===updated.id&&item.layer!=='original'&&(item.version!==updated.version||(item.layer==='preview'&&item.draftId!==updated.draft?.id)))tileCache.delete(key);
+    for(const [key,item] of tileCache)if(item.photoId===updated.id&&item.layer!=='original'&&(item.version!==updated.version||(previewLayer(item.layer)&&item.draftId!==updated.draft?.id)))tileCache.delete(key);
   }
   function mutateSelection(next){
     if(!editable()||hasDraft()||same(next,state.desired))return;
@@ -312,7 +337,7 @@
   function renderStatus(){
     let text=state.message;const analysisError=photo()?.analysis?.status==='error'?photo().analysis.message:null;
     if(state.importing)text='正在导入照片并准备原尺寸图块…';
-    else if(state.exporting)text='正在导出原尺寸 PNG…';
+    else if(state.exporting)text='正在导出原尺寸照片…';
     else if(state.manualPending)text=photo()?.analysis?.message||'正在修补标记区域，请等待处理完成…';
     else if(state.mutating)text='正在更新局部修补…';
     else if(state.dirty)text='修补尚未保留。';
@@ -431,7 +456,7 @@
     if(workspace()&&!workspace().canLeavePhoto()){renderStatus();return;}
     if(busy()||state.mutating||state.dirty)return;
     if(hasDraft()){state.error='有未提交的标记，请先修补或清除标记后再导入照片。';renderStatus();return;}
-    const accepted=[...files].filter(f=>/\.(jpe?g|png|tiff?|webp)$/i.test(f.name));if(!accepted.length){state.error='请选择 JPEG、PNG、TIFF 或 WebP 照片。';renderStatus();return;}
+    const accepted=[...files].filter(f=>/\.(jpe?g|png|tiff?|webp|cr2|cr3|nef|nrw|arw|srf|sr2|raf|dng|orf|rw2|pef|srw|raw|rwl|3fr|fff|iiq|kdc|dcr|mos|mrw|erf)$/i.test(f.name));if(!accepted.length){state.error='请选择 JPEG、PNG、TIFF、WebP 或相机 RAW 文件。RAW 支持取决于相机型号与压缩方式。';renderStatus();return;}
     const form=new FormData();accepted.forEach(f=>form.append('files',f));state.importing=true;state.error=null;renderControls();
     let ids=[],importError=null;
     try{const data=await api('/api/import',{method:'POST',body:form});for(const p of data.photos||[]){merge(p);ids.push(p.id);}if(data.errors?.length)state.error=data.errors.map(e=>typeof e==='string'?e:e.error||e.message).join('；');}
@@ -441,7 +466,7 @@
   }
   async function exportPhoto(){
     const p=photo();if(!p||$('exportButton').disabled)return;state.exporting=true;state.error=null;renderControls();
-    try{const data=await post(`/api/photos/${encodeURIComponent(p.id)}/export`,{expected_version:p.version});const box=$('exportResult');box.replaceChildren();box.hidden=false;const text=document.createElement('div');text.textContent='原尺寸 PNG 已导出：'+(data.path||'');box.append(text);if(data.url){const a=document.createElement('a');a.href=data.url;a.download='';a.textContent='下载导出的 PNG';box.append(a);}state.message='原尺寸 PNG 已导出。';}
+    try{const format=$('exportFormat')?.value||'png',label={png:'PNG · 8 位',jpeg:'JPEG · 8 位',tiff16:'TIFF · 16 位'}[format];const data=await post(`/api/photos/${encodeURIComponent(p.id)}/export`,{expected_version:p.version,format,quality:Number($('exportQuality')?.value)||95});const box=$('exportResult');box.replaceChildren();box.hidden=false;const text=document.createElement('div');text.textContent=`原尺寸 ${label} 已导出：`+(data.path||'');box.append(text);if(data.url){const a=document.createElement('a');a.href=data.url;a.download='';a.textContent='保存导出照片';box.append(a);}state.message=`原尺寸 ${label} 已导出。`;$('exportDialog')?.close();}
     catch(e){state.error=await refreshConflict(e,p.id);}
     finally{state.exporting=false;renderControls();}
   }
@@ -498,7 +523,7 @@
   $('clearSelection').onclick=clearRepairs;$('restoreAll').onclick=restoreAll;$('undoButton').onclick=undo;$('redoButton').onclick=redo;$('exportButton').onclick=exportPhoto;
   $('retryButton').onclick=()=>{state.error=null;for(const [key,item] of tileCache)if(item.state==='error')tileCache.delete(key);if(!state.token)boot();else if(workspace()?.retryPreview())return;else if(state.dirty)flushSelection();else if(state.manualError&&!state.draftNeedsReview)submitManual();else if(!hasDraft()&&photo()?.analysis?.status==='error')analyze();scheduleDraw();};
   document.addEventListener('keydown',e=>{
-    const typing=!!e.target.closest?.('input:not([type=range]):not([type=checkbox]),textarea,select,[contenteditable=true]');if(typing||e.isComposing)return;
+    const typing=!!e.target.closest?.('input:not([type=range]):not([type=checkbox]),textarea,select,[contenteditable=true]');if(typing||e.isComposing||document.querySelector('dialog[open]'))return;
     if(workspace()?.handleKey(e))return;
     if(e.key==='Escape'&&hasDraft()&&!state.manualPending){e.preventDefault();clearDraft();return;}
     if(e.code==='Space'&&state.hovered&&photo()&&!e.target.closest?.('button,input')){e.preventDefault();for(const pane of Object.values(panes))endBrush(pane);state.spacePan=true;updateBrushCursors();return;}
@@ -529,6 +554,25 @@
     if(hasDraft())throw new Error('手动标记尚未修补，请先修补标记区域，或清除标记后再退出。');
     if(!(workspace()?.canUseCommittedActions()??true))
       throw new Error('调整尚未保留，请先点击“保留调整”或“取消草稿”后再退出。');
+  };
+  window.portraitlabQuitState=()=>{
+    const editor=workspace()?.state,draft=!!photo()?.draft;
+    const unsettled=busy()||state.mutating||state.dirty||state.historyPending||hasDraft()||drawing()||
+      state.photos.some(item=>item.analysis?.status==='running'||item.development?.status==='running')||
+      !!(editor?.pendingGray||editor?.rawDirty||editor?.gesture||editor?.previewQueued||editor?.previewTimer||editor?.previewError)||
+      ['running','downloading'].includes(editor?.models?.download?.status)||
+      (draft&&!(workspace()?.previewVisibleReady()??false));
+    return {draft,unsettled:!!unsettled};
+  };
+  window.portraitlabResolveQuitDraft=async action=>{
+    if(!['retain','discard'].includes(action))throw new Error('退出操作无效。');
+    if(window.portraitlabQuitState().unsettled)throw new Error('当前调整尚未完成，请返回照片并等待处理完成。');
+    if(photo()?.draft){if(action==='retain')await workspace().retain();else await workspace().discard();}
+    // retain/discard surface their failures in the editor; this verification
+    // also rejects a no-op or failed save, so the host cannot close silently.
+    await window.portraitlabPrepareToQuit();
+    if(photo()?.draft)throw new Error('草稿尚未处理，请返回照片检查。');
+    return {ready:true};
   };
   // Expose state and coordinate helpers for deterministic local prototype QA.
   window.PortraitV2={state,panes,photo,levelFor,imagePoint,transform,setZoom,fit,setMode,setLayout,focusCandidate,toggleCandidate,undo,redo,flushSelection,drawAll,api,tileCache,setTool,clearDraft,undoDraftStroke,submitManual,restoreAll,merge,renderPhoto,renderControls,renderLibrary,renderModes,scheduleDraw,selectPhoto,ensureResult,renderStatus,exportPhoto};

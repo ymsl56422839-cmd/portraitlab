@@ -21,13 +21,14 @@ from fastapi import HTTPException
 from . import retouch_engine as retouch
 from . import lighting_v2 as lighting
 from . import geometry_v2 as geometry
+from . import dodge_burn
 
 
 def defaults():
     return {'retouch':deepcopy(retouch.DEFAULT_PARAMS),'lighting':deepcopy(lighting.DEFAULT_LIGHTING),
             'geometry':geometry.validate_geometry(None),
             'local':{'enabled':False,'rect':None,'feather':20.,'params':deepcopy(retouch.DEFAULT_PARAMS)},
-            'protection':[]}
+            'protection':[], 'dodge_burn':{'enabled':True,'opacity':1.,'strokes':[]}}
 
 
 def number(value,lo,hi,label):
@@ -42,6 +43,7 @@ def validate_settings(raw,width,height):
     settings['retouch']=retouch.validate_params(settings['retouch'])
     settings['lighting']=lighting.validate_lighting(settings['lighting'])
     settings['geometry']=geometry.validate_geometry(settings['geometry'])
+    settings['dodge_burn']=dodge_burn.validate_settings(settings['dodge_burn'])
     local=settings['local']
     if not isinstance(local,dict) or set(local)-{'enabled','rect','feather','params'}:raise ValueError('局部调整设置无效。')
     local={**defaults()['local'],**local}
@@ -112,7 +114,7 @@ def protection_mask(bounds,strokes):
             alpha=np.clip((r-distance)/max(1.,r*.2),0,1)
             one=np.maximum(one,alpha*alpha*(3-2*alpha))
         mask=np.maximum(mask,one) if stroke['mode']=='protect' else mask*(1-one)
-    return mask
+    return mask.astype(np.float32)
 
 
 def save_analysis(directory,analysis):
@@ -139,12 +141,27 @@ class Workspace:
         self.store=store
         self.assets={}
         self.drafts={}
+        self.draft_path=store.data/'drafts.json'
+        if self.draft_path.is_file():
+            try:
+                saved=json.loads(self.draft_path.read_text(encoding='utf-8'))
+                for identifier,draft in saved.items():
+                    p=store.photos.get(identifier)
+                    if p and draft.get('base_version')==p['version']:
+                        draft['settings']=validate_settings(draft['settings'],p['width'],p['height'])
+                        self.drafts[identifier]={**draft,'recovered':True}
+            except (ValueError,KeyError,TypeError):
+                # Keep the damaged file for diagnosis instead of overwriting it.
+                self.draft_path.rename(self.draft_path.with_name('drafts-invalid-'+uuid.uuid4().hex+'.json'))
         self.batch={'status':'idle','items':[],'message':'尚未批量套用预设。'}
         self.process=None
         for p in store.photos.values():
             p.pop('_batch_busy',None)
-            p['working_format']='8-bit sRGB input; float32 linear editing; 8-bit sRGB PNG output'
             p.setdefault('settings',defaults())
+            p['settings']=validate_settings(p['settings'],p['width'],p['height'])
+            p.setdefault('development',{'is_raw':False,'status':'legacy','recipe':{},'metadata':{},
+                'message':'旧项目为 8 位底图；重新导入源文件可使用显影。'})
+            if p['development'].get('status')=='running':p['development'].update(status='error',message='上次显影已中断，原结果仍保留，可重新显影。')
             p.setdefault('_assets',{})
             p.setdefault('preparation',{'status':'idle','analysis_ready':False,'skin_ready':False,'geometry_ready':False,'message':'可先调整曝光与色彩；人像专项需准备照片。'})
             if p['preparation']['status']=='running':p['preparation'].update(status='error',message='上次照片准备已中断，可以重新准备。')
@@ -156,10 +173,17 @@ class Workspace:
         p['edit_feedback']=deepcopy(p['draft'].get('feedback',{})) if p['draft'] else self.geometry_feedback(p,p['settings'])
         p['batch_busy']=bool(p.pop('_batch_busy',False))
         p.pop('_assets',None)
+        p.pop('_source',None)
+        p.pop('_initial_source',None)
+        p.pop('_original_file',None)
+        p.pop('_initial_development',None)
+        p['undo_label']=p.get('_edit_label','调整照片') if p.get('history') else ''
+        p['redo_label']=p['redo'][-1].get('_edit_label','调整照片') if p.get('redo') else ''
+        p['snapshots']=[{k:s[k] for k in ('id','name','created_at')} for s in p.get('snapshots',[])]
         return p
 
     def busy(self,p):
-        return p['analysis']['status']=='running' or p.get('preparation',{}).get('status')=='running' or p.get('_batch_busy',False)
+        return p['analysis']['status']=='running' or p.get('preparation',{}).get('status')=='running' or p.get('_batch_busy',False) or p.get('development',{}).get('status')=='running'
 
     def ensure_editable(self,p,expected,allow_draft=False):
         if self.store.closing:raise HTTPException(409,'原型正在退出。')
@@ -238,8 +262,16 @@ class Workspace:
             self.ensure_editable(p,body.get('expected_version'),allow_draft=True)
             settings=validate_settings(body.get('settings'),p['width'],p['height'])
             self.validate_ready(p,settings)
+            self.stroke_records(identifier,settings)
             feedback=self.geometry_feedback(p,settings)
-            self.drafts[identifier]={'id':uuid.uuid4().hex,'base_version':p['version'],'settings':settings,'feedback':feedback}
+            old=self.drafts.get(identifier)
+            self.drafts[identifier]={'id':uuid.uuid4().hex,'base_version':p['version'],'settings':settings,'feedback':feedback,
+                'stroke_requests':deepcopy((old or {}).get('stroke_requests',{}))}
+            try:self.persist_drafts()
+            except Exception:
+                if old:self.drafts[identifier]=old
+                else:self.drafts.pop(identifier,None)
+                raise
         return self.store.public(identifier)
 
     def commit(self,identifier,body):
@@ -254,9 +286,11 @@ class Workspace:
             if draft['settings']!=p.get('settings',defaults()):
                 p['history'].append(self.store.snapshot(p));p['history']=p['history'][-100:];p['redo']=[]
                 p['settings']=deepcopy(draft['settings']);p['version']+=1
+                p['_edit_label']='中性灰精修' if p['settings']['dodge_burn']!=before['settings'].get('dodge_burn',defaults()['dodge_burn']) else '保留照片调整'
                 try:self.store.persist()
                 except Exception:self.store.photos[identifier]=before;raise
             self.drafts.pop(identifier,None)
+            self.persist_drafts()
         return self.store.public(identifier)
 
     def discard(self,identifier,body):
@@ -266,6 +300,10 @@ class Workspace:
             draft=self.drafts.get(identifier)
             if draft and body.get('preview_id')!=draft['id']:raise HTTPException(409,'草稿已变化，请刷新。')
             self.drafts.pop(identifier,None)
+            try:self.persist_drafts()
+            except Exception:
+                if draft:self.drafts[identifier]=draft
+                raise
         return self.store.public(identifier)
 
     def reset(self,identifier,body):
@@ -273,13 +311,86 @@ class Workspace:
             p=self.store.photos[identifier]
             self.ensure_editable(p,body.get('expected_version'),allow_draft=True)
             before=deepcopy(p)
-            if p['selected_ids'] or p.get('settings',defaults())!=defaults():
+            developed=p.get('_initial_source') and p.get('_source')!=p['_initial_source']
+            if p['selected_ids'] or p.get('settings',defaults())!=defaults() or developed:
                 p['history'].append(self.store.snapshot(p));p['history']=p['history'][-100:];p['redo']=[]
                 p['selected_ids']=[];p['settings']=defaults();p['version']+=1
+                p['_edit_label']='恢复全部调整'
+                if developed:
+                    p['_source']=deepcopy(p['_initial_source']);p['source_revision']=p['_source']['generation']
+                    p['development']=deepcopy(p.get('_initial_development',p['development']))
+                    p.update(_assets={},candidates=[],analysis_generation='none',faces=[],face_index=None,
+                        analysis={'status':'idle','message':'已恢复最初导入的显影。'},manual_requests={},
+                        preparation={'status':'idle','analysis_ready':False,'skin_ready':False,'geometry_ready':False})
                 try:self.store.persist()
                 except Exception:self.store.photos[identifier]=before;raise
             self.drafts.pop(identifier,None)
+            self.persist_drafts()
         return self.store.public(identifier)
+
+    def persist_drafts(self):
+        from .server import write_json
+        write_json(self.draft_path,self.drafts)
+
+    def stroke_records(self,identifier,settings):
+        records=[]
+        for stroke_id in settings.get('dodge_burn',{}).get('strokes',[]):
+            if not isinstance(stroke_id,str) or len(stroke_id)!=32 or any(c not in '0123456789abcdef' for c in stroke_id):
+                raise ValueError('中性灰笔画编号无效。')
+            path=self.store.folder(identifier)/'dodge-burn'/(stroke_id+'.json')
+            if not path.is_file():raise ValueError('中性灰笔画不存在或不属于当前照片。')
+            p=self.store.photos[identifier]
+            records.append(dodge_burn.validate_record(json.loads(path.read_text(encoding='utf-8')),(p['width'],p['height'])))
+        return records
+
+    def add_stroke(self,identifier,body):
+        if set(body)-{'expected_version','preview_id','stroke','request_id'}:raise ValueError('中性灰笔画参数无效。')
+        request_id=body.get('request_id',uuid.uuid4().hex)
+        if not isinstance(request_id,str) or not 1<=len(request_id)<=128:raise ValueError('笔画请求编号无效。')
+        fingerprint=hashlib.sha256(json.dumps(body.get('stroke'),sort_keys=True).encode()).hexdigest()
+        with self.store.lock:
+            p=self.store.photos[identifier]
+            self.ensure_editable(p,body.get('expected_version'),allow_draft=True)
+            draft=self.drafts.get(identifier)
+            previous=(draft or {}).get('stroke_requests',{}).get(request_id)
+            if previous:
+                if previous['fingerprint']!=fingerprint:raise HTTPException(409,'笔画请求编号已用于其他笔触。')
+                if previous['stroke_id'] not in draft['settings']['dodge_burn']['strokes']:
+                    raise HTTPException(409,'此笔画已被撤销，请重新落笔。')
+                return self.store.public(identifier)
+            if (draft or body.get('preview_id')) and (not draft or draft['id']!=body.get('preview_id')):
+                raise HTTPException(409,'草稿已变化，笔画未应用，请重新查看画面。')
+            settings=deepcopy(draft['settings'] if draft else p['settings'])
+            self.validate_ready(p,settings)
+            record=dodge_burn.capture_stroke(body.get('stroke'),(p['width'],p['height']),
+                settings['geometry'],self.read_assets(p).get('raw',{}))
+            stroke_id=uuid.uuid4().hex
+            from .server import write_json
+            settings['dodge_burn']['strokes'].append(stroke_id)
+            settings['dodge_burn']['enabled']=True
+            settings=validate_settings(settings,p['width'],p['height'])
+            write_json(self.store.folder(identifier)/'dodge-burn'/(stroke_id+'.json'),record)
+            requests=deepcopy((draft or {}).get('stroke_requests',{}))
+            requests[request_id]={'fingerprint':fingerprint,'stroke_id':stroke_id}
+            self.drafts[identifier]={'id':uuid.uuid4().hex,'base_version':p['version'],'settings':settings,
+                'feedback':self.geometry_feedback(p,settings),'stroke_requests':requests}
+            try:self.persist_drafts()
+            except Exception:
+                if draft:self.drafts[identifier]=draft
+                else:self.drafts.pop(identifier,None)
+                raise
+            return self.store.public(identifier)
+
+    def gray(self,identifier,bounds,p,settings):
+        size=(p['width'],p['height'])
+        strokes=self.stroke_records(identifier,settings)
+        def reader(box):
+            gray=dodge_burn.gray_region(box,strokes,size)
+            return np.repeat(gray[...,None],3,axis=2)
+        # Gray is a display-referred diagnostic, not a linear image.
+        result=geometry.render_region(SourceReader(reader,size),bounds,settings['geometry'],
+            self.read_assets(p).get('raw',{}),image_size=size)
+        return np.rint(np.clip(result,0,1)*255).astype(np.uint8)
 
     def read_assets(self,p):
         spec=p.get('_assets',{})
@@ -303,20 +414,23 @@ class Workspace:
             self.assets[key]=result
         return result
 
-    def render(self,identifier,bounds,snapshot,settings=None,context=None):
+    def render(self,identifier,bounds,snapshot,settings=None,context=None,linear_output=False):
         p=snapshot;settings=settings or p.get('settings',defaults())
-        if settings==defaults():return context['repaired'](bounds) if context else self.store.repair_region(identifier,bounds,snapshot=p)
+        if settings==defaults():
+            result=context['repaired'](bounds) if context else self.store.repair_region(identifier,bounds,snapshot=p,linear_output=True)
+            return result if linear_output else to_srgb(result)
         if context is None:self.validate_ready(p,settings)
-        source=context['source'] if context else self.store.original(identifier)
+        source=context['source'] if context else self.store.original(identifier,p)
+        linear_source=context['linear'] if context else self.store.linear(identifier,p)
         size=(p['width'],p['height'])
         assets=context['assets'] if context else self.read_assets(p)
         analysis=assets.get('analysis',{})
         read_marks,marks_available=(context['marks'],context['marks_available']) if context else self.mark_reader(identifier,p)
         # The canonical source includes opt-in repair candidates, never another preview.
-        def repaired(box):return context['repaired'](box) if context else self.store.repair_region(identifier,box,snapshot=p)
+        def repaired(box):return context['repaired'](box) if context else self.store.repair_region(identifier,box,snapshot=p,linear_output=True)
         def compute_grade(box):
             return retouch.render_region(source,box,settings['retouch'],analysis,
-                skin_fields=assets.get('skin'),region_reader=repaired,linear_output=True,
+                skin_fields=assets.get('skin'),region_reader=repaired,reader_linear=True,linear_output=True,
                 mark_region_reader=read_marks,mark_region_available=marks_available)
         def graded(box):
             return context['grade'](settings['retouch'],box,compute_grade) if context else compute_grade(box)
@@ -332,13 +446,19 @@ class Workspace:
                     result=result+(changed-result)*alpha[...,None]
             if settings['lighting'].get('enabled'):
                 result=lighting.render_region(result,assets.get('lighting',{}),settings['lighting'],box,size,linear_input=True)
+            db=settings.get('dodge_burn',{})
+            if db.get('enabled') and db.get('opacity',1)>0 and db.get('strokes'):
+                if context:
+                    gray=dodge_burn.gray_region(box,context['dodge_strokes'],context['native_size'],render_size=size)
+                    result=dodge_burn.blend_gray(result,gray,db['opacity'])
+                else:result=dodge_burn.render_region(result,box,db,self.stroke_records(identifier,settings),size)
             if settings['protection']:
                 alpha=protection_mask(box,settings['protection'])
                 x0,y0,x1,y1=box
-                result=result+(to_linear(source[y0:y1,x0:x1])-result)*alpha[...,None]
+                result=result+(linear_source[y0:y1,x0:x1]-result)*alpha[...,None]
             return result
-        result=geometry.render_region(SourceReader(unwarped,size),bounds,settings['geometry'],assets.get('raw',{}),image_size=size)
-        return to_srgb(result)
+        result=np.asarray(geometry.render_region(SourceReader(unwarped,size),bounds,settings['geometry'],assets.get('raw',{}),image_size=size),dtype=np.float32)
+        return result if linear_output else to_srgb(result)
 
     def remove(self,identifiers):
         if not isinstance(identifiers,list) or not 1<=len(identifiers)<=100 or len(set(identifiers))!=len(identifiers):
@@ -383,13 +503,13 @@ class Workspace:
                 self.store.photos[identifier]['preparation'].update(status='error',message=str(error))
                 self.store.persist()
 
-    def _prepare_sync(self,identifier,features,device,face_index=None):
+    def _prepare_sync(self,identifier,features,device,face_index=None,*,snapshot=None,publish=True):
         started=perf_counter()
         with self.store.lock:
-            p=deepcopy(self.store.photos[identifier])
+            p=deepcopy(snapshot if snapshot is not None else self.store.photos[identifier])
         assets=deepcopy(p.get('_assets',{}))
         ready=deepcopy(p['preparation'])
-        original=self.store.original(identifier);height,width=original.shape[:2]
+        original=self.store.original(identifier,p);height,width=original.shape[:2]
         directory=self.store.folder(identifier)/'prepared'/uuid.uuid4().hex
         directory.mkdir(parents=True)
         if self.store.closing:raise ValueError('原型正在退出。')
@@ -432,15 +552,15 @@ class Workspace:
             yy,xx=np.mgrid[y0:y1,x0:x1].astype(np.float32)
             allowed=cv2.remap(field,(xx+.5)*field.shape[1]/width-.5,(yy+.5)*field.shape[0]/height-.5,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE)
             mask=directory/'skin-allowed.npy';np.save(mask,np.clip(allowed,0,1),allow_pickle=False)
-            self._progress(identifier,'正在生成可调的神经均肤层。')
-            request={'kind':'skin','input':str(self.store.folder(identifier)/'original.npy'),'roi':roi,'allowed_mask':str(mask),
+            if publish:self._progress(identifier,'正在生成可调的神经均肤层。')
+            request={'kind':'skin','input':str(self.store.input_path(identifier,p)),'roi':roi,'allowed_mask':str(mask),
                 'vendor':str(Path(self.store.vendor).resolve()),'models':str(Path(self.store.neural_models).resolve()),
                 'output':str(directory/'skin'),'device':device,'cache_root':str(self.store.data/'cache'/'worker')}
             self.store._request_worker(request)
             assets['skin']=str(directory/'skin');ready['skin_ready']=True
         if 'lighting' in features and not ready.get('geometry_ready'):
-            self._progress(identifier,'正在分析空间起伏与主体范围。')
-            request={'input':str(self.store.folder(identifier)/'original.npy'),'subject_mask':assets['subject_mask'],
+            if publish:self._progress(identifier,'正在分析空间起伏与主体范围。')
+            request={'input':str(self.store.input_path(identifier,p)),'subject_mask':assets['subject_mask'],
                 'models':str(Path(self.store.analysis_models).resolve()),'output':str(directory/'lighting'),'device':device,'edge':1536}
             path=directory/'lighting-request.json';path.write_text(json.dumps(request),encoding='utf-8')
             env=self.store.worker_environment()
@@ -461,6 +581,10 @@ class Workspace:
             points=np.asarray(points)*[width,height];lo,hi=np.maximum(points.min(0),0),np.minimum(points.max(0),[width,height])
             public_faces.append({'face_index':index,'bounds':[int(lo[0]),int(lo[1]),int(hi[0]),int(hi[1])]})
         with self.store.lock:
+            if not publish:
+                p.update(_assets=assets,faces=public_faces,face_index=face_index,
+                    preparation={**ready,'status':'ready','message':'照片分析已与显影同步。','device':device,'seconds':perf_counter()-started})
+                return p
             current=self.store.photos[identifier]
             if self.store.closing:raise ValueError('照片准备已随原型退出而取消。')
             if current['version']!=p['version']:
@@ -528,5 +652,6 @@ class Workspace:
 
     def close(self):
         with self.store.lock:
+            self.persist_drafts()
             if self.process and self.process.poll() is None:self.process.terminate()
 

@@ -10,16 +10,17 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><strong>照影</strong><span>人像修图 · 开发版</span></div>
+    <div class="brand"><strong>照影</strong><span>人像修图</span></div>
     <div class="module-label" id="moduleName">修片</div>
     <button id="modelsButton" class="models-entry"><strong>模型与计算设备</strong><span id="modelEntryState">正在检查…</span></button>
-    <button id="exportButton" class="primary" disabled>导出 PNG</button>
+    <div class="sidebar-actions"><button id="toggleLibrary" aria-pressed="true" title="显示或隐藏照片库">照片库</button><button id="toggleTools" aria-pressed="true" title="显示或隐藏调整面板">调整面板</button></div>
+    <button id="exportButton" class="primary" disabled>导出照片</button>
   </header>
   <main class="workspace">
     <aside class="library" aria-label="照片库">
       <div class="library-heading"><strong>照片库</strong><span id="photoCount">0</span></div>
       <button id="importButton" class="import-button">＋ 导入照片</button>
-      <p class="library-note">也可将照片拖入画布</p>
+      <p class="library-note">支持 RAW · 也可拖入画布</p>
       <div class="library-selection"><label><input id="selectAllPhotos" type="checkbox">全选</label><span id="selectedPhotoCount">未多选</span></div>
       <div id="photoList" class="photo-list"></div>
       <div class="library-footer"><button id="removeSelectedPhotos" class="full-width" disabled>移除选中照片</button><p>仅从照片库移除<br>源文件保留</p></div>
@@ -30,8 +31,16 @@
         <div class="zoom-controls"><button id="zoomOut" aria-label="缩小">−</button><input id="zoomSlider" type="range" min="0" max="1000" value="500" aria-label="图片缩放"><button id="zoomIn" aria-label="放大">＋</button><output id="zoomValue">—</output><button id="zoomNative" disabled>100%</button><button id="zoomFit" disabled>适应窗口</button></div>
       </div>
       <div class="edit-toolbar">
-        <div class="tool-switch" role="group" aria-label="画布工具"><button id="browseTool" class="active" aria-pressed="true">浏览</button><button id="manualTool" aria-pressed="false">手动修补</button><button id="rectangleTool" aria-pressed="false" disabled>框选</button><button id="protectTool" aria-pressed="false" disabled>保护</button><button id="restoreMaskTool" aria-pressed="false" disabled>擦除保护</button><button id="pushTool" aria-pressed="false" disabled hidden>轮廓推拉</button></div>
+        <div class="tool-switch" role="group" aria-label="画布工具"><button id="browseTool" class="active" aria-pressed="true">浏览</button><button id="manualTool" aria-pressed="false">手动修补</button><button id="rectangleTool" aria-pressed="false" disabled>框选</button><button id="protectTool" aria-pressed="false" disabled>保护</button><button id="restoreMaskTool" aria-pressed="false" disabled>擦除保护</button><button id="pushTool" aria-pressed="false" disabled hidden>轮廓推拉</button><button id="grayTool" aria-pressed="false" disabled hidden>中性灰笔刷</button></div>
         <div class="restore-actions"><span id="restoreState">当前未应用修补</span><button id="restoreAll" class="restore-all" disabled>全部恢复原图</button></div>
+      </div>
+      <div id="grayToolbar" class="gray-toolbar" hidden aria-label="中性灰笔刷选项">
+        <div class="gray-mode-switch" role="group" aria-label="中性灰笔刷作用"><button data-gray-mode="dodge" class="active" aria-pressed="true">减淡</button><button data-gray-mode="burn" aria-pressed="false">加深</button><button data-gray-mode="restore" aria-pressed="false">恢复</button></div>
+        <label>直径 <input id="grayDiameter" type="number" min="2" max="2000" step="1" value="80" aria-label="中性灰笔刷直径"> px</label>
+        <label>柔边 <input id="graySoftness" type="number" min="0" max="100" step="1" value="80" aria-label="中性灰笔刷柔边"> %</label>
+        <label>流量 <input id="grayFlow" type="number" min="1" max="100" step="1" value="5" aria-label="中性灰笔刷流量"> %</label>
+        <details class="brush-more"><summary>更多</summary><div><label>笔触不透明度 <input id="grayStrokeOpacity" type="number" min="1" max="100" value="100"> %</label><label><input id="grayPressure" type="checkbox" checked> 压感控制流量</label><span>鼠标保持完整流量</span></div></details>
+        <button id="retryGrayStroke" hidden>重试这一笔</button><button id="discardGrayStroke" hidden>取消这一笔</button>
       </div>
       <div id="scopeToolbar" class="scope-toolbar" hidden><span id="scopeSummary">框选仅作用于局部修片</span><label id="maskSizeField" hidden>笔刷直径<input id="maskDiameter" type="range" min="4" max="1000" value="80"><output id="maskDiameterValue">80 px</output></label><label><input id="showEditOverlays" type="checkbox" checked>显示编辑范围</label><button id="removeLocalLayer" disabled>移除局部调整</button><button id="clearProtection" disabled>清除保护</button></div>
       <div id="manualToolbar" class="manual-toolbar" hidden>
@@ -56,14 +65,29 @@
     </section>
     <aside class="tools" aria-label="局部修补工具">
       <div class="tools-heading"><strong>照片调整</strong><span id="panelState" class="research-tag">选择照片</span></div>
-      <nav class="workspace-tabs" role="tablist" aria-label="照片处理模块"><button data-workspace-tab="retouch" role="tab" aria-selected="true" class="active">修片</button><button data-workspace-tab="geometry" role="tab" aria-selected="false">塑形</button><button data-workspace-tab="lighting" role="tab" aria-selected="false">光影</button><button data-workspace-tab="presets" role="tab" aria-selected="false">预设</button></nav>
+      <nav class="workspace-tabs" role="tablist" aria-label="照片处理模块"><button data-workspace-tab="develop" role="tab" aria-selected="false">显影</button><button data-workspace-tab="retouch" role="tab" aria-selected="true" class="active">修片</button><button data-workspace-tab="geometry" role="tab" aria-selected="false">塑形</button><button data-workspace-tab="lighting" role="tab" aria-selected="false">光影</button></nav>
       <div class="tool-scroll">
+        <section data-workspace-panel="develop" hidden>
+          <div class="section-heading"><h3>RAW 显影</h3><span id="rawFormatBadge" class="format-badge">选择照片</span></div>
+          <p id="developmentStatus" class="subtle" role="status">导入相机 RAW 文件，调整白平衡与影调。</p>
+          <button id="importRaw" class="full-width">导入 RAW 或照片</button>
+          <details class="raw-source-details"><summary>原片信息</summary><dl id="rawMetadata" class="raw-metadata"></dl></details>
+          <figure class="raw-histogram"><canvas id="rawHistogram" width="512" height="140" aria-label="全图显影 RGB 直方图"></canvas><figcaption id="histogramCaption">全图显影显示参考</figcaption><span id="histogramClipping"></span></figure>
+          <label class="field">白平衡<select id="rawWhiteBalance"><option value="camera">相机白平衡</option><option value="auto">自动白平衡</option><option value="custom">自定色温</option><option value="sample" disabled>中性点取样</option></select></label><button id="rawEyedropper" class="full-width" disabled>吸管 · 选择中性色</button>
+          <div id="developmentControlHost"></div>
+          <div class="button-pair"><button id="resetDevelopment" disabled>复位参数</button><button id="cancelDevelopment" disabled>取消改动</button></div><button id="applyDevelopment" class="primary full-width" disabled>应用显影</button>
+          <p class="subtle">原件保留。显影变更后，依赖底图的分析与修补需要重新计算。</p>
+          <details class="scope-note"><summary>色彩与文件支持</summary><p>显影进入高精度 sRGB 工作底图；原图对照显示首次导入时的原始显影。相机型号和压缩方式由当前 LibRaw 决定。不支持的文件会给出具体错误。</p></details>
+        </section>
         <section data-workspace-panel="retouch">
-          <div class="subtabs" role="group" aria-label="修片工具"><button data-repair-tab="adjustments" class="active" aria-pressed="true">肤质与色彩</button><button data-repair-tab="blemishes" aria-pressed="false">瑕疵修补</button></div>
+          <button id="openPresets" class="context-preset-button" aria-expanded="false">人像预设 <span>选择起点 ›</span></button>
+          <div id="presetDock"></div>
+          <div class="subtabs" role="group" aria-label="修片工具"><button data-repair-tab="adjustments" class="active" aria-pressed="true">肤质色彩</button><button data-repair-tab="blemishes" aria-pressed="false">瑕疵修补</button><button data-repair-tab="gray" aria-pressed="false">中性灰</button></div>
           <section id="retouchAdjustments">
             <div class="preparation-card"><strong id="retouchPreparationState">正在检查处理能力…</strong><p id="retouchPreparationMessage">导入照片后，可准备人物分区与精修效果。</p><button id="prepareRetouch" class="full-width" disabled>准备精修</button></div>
             <div class="edit-scope-switch" role="group" aria-label="修片作用范围"><button data-retouch-scope="global" aria-pressed="true" class="active">全图</button><button data-retouch-scope="local" aria-pressed="false" disabled>框选区域</button></div>
             <p id="retouchScopeNote" class="subtle">调整整张照片；框选后可另设局部效果。</p>
+            <div class="parameter-search"><input id="parameterSearch" type="search" placeholder="查找参数" aria-label="查找修片参数"><button id="favoritesOnly" aria-pressed="false" title="仅显示收藏参数">收藏</button></div>
             <div id="retouchControlHost"></div>
             <button id="resetRetouch" class="full-width" disabled>重置当前修片层</button>
           </section>
@@ -77,6 +101,19 @@
         <div class="candidate-heading"><strong>修补位置 <span id="candidateCount">0</span></strong><button id="clearSelection" class="quiet" title="关闭全部自动与手动修补，保留修片、塑形和灯光参数。" disabled>清除修补</button></div>
         <div class="candidate-guide"><label><input id="showMarkers" type="checkbox" checked> 在画布显示位置</label><span id="selectionSummary">尚未分析</span></div>
         <div id="candidateList" class="candidate-list"><p class="candidate-empty">分析完成后，点击一处候选查看原尺寸细节，勾选后修补。再次取消勾选可恢复该处。</p></div>
+          </section>
+          <section id="retouchGray" hidden>
+            <div class="section-heading"><h3>中性灰精修</h3><span class="format-badge">无需模型</span></div>
+            <p class="subtle">低流量整理局部明暗与面部体积。在处理结果上涂抹，松开后细化画面。</p>
+            <button id="activateGray" class="full-width">在画布精修明暗</button>
+            <div class="layer-heading"><label><input id="grayEnabled" type="checkbox" checked> 启用中性灰层</label><span id="grayStrokeCount">0 笔</span></div>
+            <div id="grayLayerControlHost"></div>
+            <label class="field">笔刷作用范围<select id="grayScope"><option value="image">整张照片</option><option value="rectangle">独立框选范围</option></select></label><button id="graySelectRectangle" class="full-width" hidden>框选精修范围</button><label id="grayFeatherField" class="field" hidden>选区羽化 <input id="grayFeather" type="number" min="0" max="1000" value="20"> px</label>
+            <p id="grayScopeNote" class="subtle">不会自动继承框选区域。</p><p id="grayProtectionNote" class="subtle"></p><button id="grayEditProtection" class="quiet">编辑保护范围</button>
+            <label class="field">观察辅助<select id="grayObservation"><option value="color">正常彩色</option><option value="mono">黑白观察</option><option value="contrast">增强反差</option><option value="gray">只看中性灰层</option></select></label>
+            <p class="subtle">观察辅助仅影响结果视图，不参与导出。</p>
+            <div class="button-pair"><button id="undoGray" disabled>撤销上一笔</button><button id="clearGray" disabled>清除中性灰层</button></div>
+            <details class="scope-note"><summary>笔刷快捷键与操作</summary><p>X 切换减淡与加深；按住 Alt 临时反向；[ / ] 调整直径；空格平移；Ctrl+Z 撤销。仅在中性灰工具与当前画布内生效。</p><p>50% 灰柔光层用于明暗整理。恢复笔刷将涂抹处还原到中性灰，不清除其他模块的调整。</p></details>
           </section>
         </section>
         <section data-workspace-panel="geometry" hidden>
@@ -95,7 +132,7 @@
           <label class="field">光源类型<select id="lightType" disabled><option value="directional">方向光</option><option value="point">点光源</option><option value="spot">聚光灯</option><option value="area">柔光面光源</option></select></label>
           <div id="lightingControlHost"></div><div class="button-pair"><button id="removeLight" disabled>移除此光源</button><button id="resetLighting" disabled>重置全部灯光</button></div>
         </section>
-        <section data-workspace-panel="presets" hidden>
+        <section id="portraitPresetPanel" class="context-presets" hidden>
           <p class="explanation">按照片用途选择起点，再检查肤质与五官细节。年龄分类由你选择。</p>
           <div id="presetCategories" class="preset-categories" role="group" aria-label="预设人像分类"></div>
           <input id="presetSearch" class="preset-search" type="search" placeholder="搜索效果或用途" aria-label="搜索预设">
@@ -105,11 +142,13 @@
           <button id="applyBatchPreset" class="primary full-width" disabled hidden>套用到所选照片</button><p id="batchStatus" class="subtle" role="status" hidden></p>
         </section>
         <div id="exportResult" class="export-result" hidden></div>
+        <details id="historyPanel" class="history-panel"><summary>历史与快照</summary><div id="editHistoryList" class="edit-history-list"></div><label class="field">快照名称<input id="snapshotName" type="text" maxlength="80" placeholder="例如：自然肤质"></label><button id="createSnapshot" class="full-width" disabled>保存当前已保留状态</button><div id="snapshotList" class="snapshot-list"></div></details>
       </div>
     </aside>
   </main>
   <div id="statusBar" class="statusbar" role="status" aria-live="polite"><span id="statusText">正在连接本机服务…</span><button id="retryButton" hidden>重试</button><span class="shortcut-note">滚轮缩放 · 拖动平移 · 鼠标所在视窗按 V 切换显示</span></div>
-  <input id="fileInput" type="file" accept="image/jpeg,image/png,image/tiff,image/webp" multiple hidden>
+  <input id="fileInput" type="file" accept="image/jpeg,image/png,image/tiff,image/webp,.cr2,.cr3,.nef,.nrw,.arw,.srf,.sr2,.raf,.dng,.orf,.rw2,.pef,.srw,.raw,.rwl,.3fr,.fff,.iiq,.kdc,.dcr,.mos,.mrw,.erf" multiple hidden>
+  <dialog id="exportDialog" class="export-dialog"><div class="dialog-heading"><h2>导出照片</h2><button id="closeExport" aria-label="关闭导出设置">×</button></div><label class="field">文件格式<select id="exportFormat"><option value="tiff16">TIFF · 16 位 · 后续精修</option><option value="png" selected>PNG · 8 位 · 无损分享</option><option value="jpeg">JPEG · 8 位 · 小体积分享</option></select></label><label id="exportQualityField" class="field" hidden>JPEG 质量 <input id="exportQuality" type="number" min="1" max="100" value="95"></label><p class="subtle">原尺寸 · sRGB 色彩空间<br>只导出已保留的照片处理结果，观察辅助不会导出。</p><button id="confirmExport" class="primary full-width">导出</button></dialog>
   <dialog id="modelsDialog" class="models-dialog"><div class="dialog-heading"><div><h2>模型与计算设备</h2><p>查看已就绪的功能、缺少的模型及当前处理设备。</p></div><button id="closeModels" aria-label="关闭模型面板">×</button></div><section class="device-card"><h3>模型推理设备</h3><label class="field">优先使用<select id="globalDeviceSelect"><option value="auto">自动选择</option><option value="cpu">CPU</option><option value="cuda">NVIDIA GPU</option></select></label><p id="deviceSummary" class="subtle">正在检查设备…</p><button id="refreshModels">重新检查模型与设备</button></section><div id="modelCatalog"></div><p id="modelsFeedback" class="subtle" role="status"></p></dialog>
 </body>
 </html>

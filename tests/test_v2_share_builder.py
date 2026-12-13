@@ -1,4 +1,6 @@
 """Small fixture tests for share-payload boundaries; no models or downloads."""
+import argparse
+import base64
 import hashlib
 import importlib.util
 import json
@@ -35,7 +37,37 @@ class ShareBuilderTests(unittest.TestCase):
         self.put("code.py", "print('portable')\n")
         plan = builder.Plan()
         plan.add(self.source, "code.py", "app/code.py", "source")
-        plan.text("VERSION.txt", "0.7.0\n", "metadata")
+        plan.text("VERSION.txt", builder.VERSION + "\n", "metadata")
+        return plan
+
+    def raw_fixture(self):
+        root = self.root / "raw"
+        for name, version in builder.RAW_PACKAGE_VERSIONS.items():
+            tag = "cp312-cp312-win_amd64" if name == "rawpy" else "py3-none-any"
+            prefix = f"{name}-{version}.dist-info"
+            files = [p for p in builder.RAW_REQUIRED_FILES if p.startswith(name + "/")]
+            files += [prefix + "/METADATA", prefix + "/WHEEL", prefix + "/licenses/LICENSE"]
+            for relative in files:
+                content = "fixture-only-not-an-executable"
+                if relative.endswith("/METADATA"):content = f"Name: {name}\nVersion: {version}\n"
+                if relative.endswith("/WHEEL"):content = f"Wheel-Version: 1.0\nTag: {tag}\n"
+                self.put(relative, content, root)
+            lines = []
+            for relative in files:
+                data = (root / relative).read_bytes()
+                digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+                lines.append(f"{relative},sha256={digest},{len(data)}")
+            lines.append(prefix + "/RECORD,,")
+            self.put(prefix + "/RECORD", "\n".join(lines), root)
+        return root
+
+    def raw_plan(self):
+        plan = builder.Plan()
+        builder.raw_entries(plan, self.raw_fixture())
+        for module in ("source_manager", "raw_processing", "raw_worker", "dodge_burn"):
+            plan.text(f"app/experiments/portraitlab_v2/{module}.py", "# fixture", "source")
+        for name in builder.RAW_LICENSE_FILES:
+            plan.text("Licenses/RAW/" + name, "fixture license", "licenses")
         return plan
 
     def test_relative_paths_reject_escape_and_windows_ads(self):
@@ -113,11 +145,78 @@ class ShareBuilderTests(unittest.TestCase):
             self.put("packaging/" + name)
         for name in ("LICENSE.txt", "NOTICE.txt"):
             self.put("licenses/webview2/" + name)
+        for name in builder.RAW_LICENSE_FILES:
+            self.put("licenses/raw/" + name)
         for name in ("acceptance-plan.json", "capability-plan.json", "personal.jpg", "state.json"):
             self.put("experiments/portraitlab_v2/" + name, "private")
         plan = builder.Plan()
         builder.source_entries(plan, repo)
         self.assertFalse(any("private" in e.source.read_text() for e in plan.entries.values()))
+        for name in ("source_manager", "raw_processing", "raw_worker", "dodge_burn"):
+            self.assertIn(f"app/experiments/portraitlab_v2/{name}.py", plan.entries)
+        for name in builder.RAW_LICENSE_FILES:
+            self.assertIn(("Licenses/RAW/" + name).casefold(), plan.entries)
+
+    def test_raw_components_are_required_and_only_recorded_packages_are_collected(self):
+        with self.assertRaisesRegex(ValueError, "raw-components"):
+            builder.make_plan(argparse.Namespace())
+        with self.assertRaisesRegex(ValueError, "raw-components"):
+            builder.raw_entries(builder.Plan(), None)
+        root = self.raw_fixture()
+        self.put("rawpy/private-photo.jpg", "private", root)
+        self.put("numpy/__init__.py", "must not shadow runtime numpy", root)
+        self.put("launch.pth", "import unsafe", root)
+        plan = builder.Plan()
+        builder.raw_entries(plan, root)
+        names = [entry.target for entry in plan.entries.values()]
+        self.assertTrue(all(x.startswith("components/raw/") for x in names))
+        self.assertFalse(any("private" in x or "/numpy/" in x or x.endswith(".pth") for x in names))
+        for relative in builder.RAW_REQUIRED_FILES:
+            self.assertIn("components/raw/" + relative, names)
+        self.assertTrue(any("dist-info/licenses/LICENSE" in x for x in names))
+
+    def test_raw_component_record_rejects_corruption_missing_native_dll_and_wrong_architecture(self):
+        root = self.raw_fixture()
+        self.put("rawpy/raw_r.dll", "changed", root)
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            builder.raw_entries(builder.Plan(), root)
+        self.raw_fixture()
+        (root / "rawpy/raw_r.dll").unlink()
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            builder.raw_entries(builder.Plan(), root)
+        self.raw_fixture()
+        wheel = root / "rawpy-0.28.0.dist-info/WHEEL"
+        wheel.write_text("Wheel-Version: 1.0\nTag: cp312-cp312-win32\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            builder.raw_entries(builder.Plan(), root)
+
+    def test_raw_manifest_verifies_runtime_path_precision_and_required_files(self):
+        destination = self.root / "RAW-fixture"
+        builder.write_build(self.raw_plan(), destination)
+        builder.verify(destination)
+        manifest_path = destination / builder.MANIFEST
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["raw_components"]["path"], "components/raw")
+        self.assertEqual(manifest["raw_components"]["tiff_export_bits"], 16)
+        manifest["raw_components"]["path"] = "wrong/path"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "contract"):
+            builder.verify(destination)
+        manifest["raw_components"]["path"] = "components/raw"
+        missing = "components/raw/rawpy/raw_r.dll"
+        manifest["files"] = [record for record in manifest["files"] if record["path"] != missing]
+        (destination / missing).unlink()
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Missing declared RAW"):
+            builder.verify(destination)
+
+    def test_raw_source_without_components_cannot_pass_distribution_verification(self):
+        plan = builder.Plan()
+        plan.text("app/experiments/portraitlab_v2/raw_processing.py", "# missing binary components", "source")
+        destination = self.root / "incomplete"
+        builder.write_build(plan, destination)
+        with self.assertRaisesRegex(ValueError, "runtime-path"):
+            builder.verify(destination)
 
     def test_duplicate_case_insensitive_target_is_rejected(self):
         plan = builder.Plan()

@@ -61,7 +61,7 @@ def build_launcher(destination: Path, work: Path, sdk_source: Path | None = None
     manifest = checked(work / 'PortraitLabV2.manifest')
     manifest.write_text('''<?xml version="1.0" encoding="utf-8"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
- <assemblyIdentity version="0.7.0.0" name="PortraitLab.Desktop.V2"/>
+ <assemblyIdentity version="0.8.0.0" name="PortraitLab.Desktop.V2"/>
  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo>
  <application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware><dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware></windowsSettings></application>
 </assembly>''', encoding='utf-8')

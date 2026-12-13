@@ -65,6 +65,6 @@ AMD/Intel 专用分析后端尚未接入，可使用 CPU；WebGL2 依赖浏览�
 源码与许可
 app 内包含源码、构建脚本、方法与验证记录。应用采用 AGPL-3.0-only；
 Python、WebView2、依赖库和模型各自保留独立许可。
-详见 LICENSE、THIRD_PARTY_NOTICES.md 和 Licenses。
+详见 LICENSE、THIRD_PARTY_NOTICES.txt 和 Licenses。
 模型固定来源和 SHA-256 位于 app/models；下载通过后才能用于推理。
 https://github.com/ymsl56422839-cmd/portraitlab

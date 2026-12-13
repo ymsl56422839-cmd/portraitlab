@@ -67,7 +67,7 @@ class ProxyRenderer:
         selected=set(p['selected_ids'])
         patches=tuple((c['id'],tuple(c['bounds']),c.get('patch'),c.get('kind')) for c in p['candidates'] if c['id'] in selected)
         return (p['id'],p['width'],p['height'],p['analysis_generation'],tuple(sorted(selected)),p['strength'],patches,
-                json.dumps(p.get('_assets',{}),sort_keys=True))
+                json.dumps(p.get('_assets',{}),sort_keys=True),p.get('source_revision','legacy'))
 
     def prepare(self,p):
         key=self.source_key(p)
@@ -76,8 +76,11 @@ class ProxyRenderer:
         identifier=p['id'];width,height=p['width'],p['height']
         factor=2**max(0,math.ceil(math.log2(max(width,height)/1280)))
         w,h=math.ceil(width/factor),math.ceil(height/factor);sx,sy=w/width,h/height
-        original=self.store.original(identifier)
+        precise=hasattr(self.store,'linear')
+        original=self.store.original(identifier,p) if precise else self.store.original(identifier)
+        master=self.store.linear(identifier,p) if precise else None
         source=resize(original,w,h);correction=np.zeros((h,w,3),np.float32)
+        linear_source=resize(master,w,h) if precise else None
         selected=[c for c in p['candidates'] if c['id'] in p['selected_ids']]
         # Re-evaluate only affected aligned native chunks; no full float image.
         chunks=set()
@@ -87,13 +90,13 @@ class ProxyRenderer:
                 for x in range(a//512,(d-1)//512+1):chunks.add((x,y))
         for x,y in sorted(chunks):
             a,b=x*512,y*512;d,e=min(width,a+512),min(height,b+512)
-            changed=self.store.repair_region(identifier,(a,b,d,e),snapshot=p)
-            delta=changed.astype(np.float32)-original[b:e,a:d]
+            changed=self.store.repair_region(identifier,(a,b,d,e),snapshot=p,linear_output=True) if precise else self.store.repair_region(identifier,(a,b,d,e),snapshot=p)
+            delta=changed.astype(np.float32)-(master[b:e,a:d] if precise else original[b:e,a:d])
             box,reduced=resample_patch(delta,[a,b,d,e],[width,height],[w,h])
             pa,pb,pd,pe=box
             correction[pb:pe,pa:pd]+=reduced
         # Never replace unedited source pixels with a separately resized chunk.
-        repaired=np.clip(np.rint(source.astype(np.float32)+correction),0,255).astype(np.uint8)
+        repaired=np.maximum(linear_source+correction,0) if precise else np.clip(np.rint(source.astype(np.float32)+correction),0,255).astype(np.uint8)
         assets=dict(self.store.workspace.read_assets(p))
         if assets.get('analysis'):
             analysis=dict(assets['analysis']);analysis['image_size']=[w,h];analysis['face_width']*=min(sx,sy)
@@ -128,6 +131,7 @@ class ProxyRenderer:
             else:grades.move_to_end(signature)
             a,b,d,e=box;return grades[signature][b:e,a:d].copy()
         context={'source':source,'assets':assets,'repaired':lambda box:repaired[box[1]:box[3],box[0]:box[2]].copy(),
+            'linear':linear_source,'native_size':(width,height),
             'marks':read_marks,'marks_available':any(np.any(mask>0) for _,mask in marks),'grade':grade}
         value={'context':context,'p':{**p,'width':w,'height':h},'sx':sx,'sy':sy}
         self.sources[key]=value
@@ -145,7 +149,10 @@ class ProxyRenderer:
             for stroke in s['protection']:
                 stroke['radius']*=scale;stroke['points']=[[x*sx,y*sy] for x,y in stroke['points']]
             proxy=prepared['p']
-            value=self.store.workspace.render(p['id'],[0,0,proxy['width'],proxy['height']],proxy,s,prepared['context'])
+            context={**prepared['context']}
+            if s.get('dodge_burn',{}).get('strokes'):
+                context['dodge_strokes']=self.store.workspace.stroke_records(p['id'],s)
+            value=self.store.workspace.render(p['id'],[0,0,proxy['width'],proxy['height']],proxy,s,context)
             self.frames[frame_key]=value
             while len(self.frames)>3:self.frames.popitem(last=False)
             return value

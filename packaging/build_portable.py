@@ -172,8 +172,8 @@ def app_source(destination):
     prepare_generated(target, destination)
     ignored = shutil.ignore_patterns(".git", ".local", ".venv", "venv", "__pycache__", "*.pyc", "*.pyo", ".pytest_cache", ".ruff_cache", ".vscode", "work", "runtime", "cache", "logs", "state.json", "*.zip", "*.log", "*.tmp", "*.part", "*.safetensors", "*.ckpt", "*.pt", "*.pth", "*.onnx", "*.tflite", "*.task")
     # Deliberate source-only allowlist: never sweep a developer's arbitrary root files.
-    source_directories = ("portraitlab", "web", "tools", "packaging", "licenses", "docs", "tests")
-    source_files = (".gitattributes", ".gitignore", "Launch.cmd", "Launch.ps1", "setup.ps1", "LICENSE", "NOTICE", "README.md", "THIRD_PARTY_NOTICES.md", "MODEL_LICENSES.md", "REPRODUCING.md", "pytest.ini", "requirements.txt", "requirements.lock.txt", "requirements-dev.txt", "requirements-relight.txt", "requirements-relight.lock.txt")
+    source_directories = ("portraitlab", "web", "tools", "packaging", "licenses", "tests")
+    source_files = (".gitattributes", ".gitignore", "Launch.cmd", "Launch.ps1", "setup.ps1", "LICENSE", "NOTICE", "README.md", "THIRD_PARTY_NOTICES.txt", "MODEL_LICENSES.md", "REPRODUCING.md", "pytest.ini", "requirements.txt", "requirements.lock.txt", "requirements-dev.txt", "requirements-relight.txt", "requirements-relight.lock.txt")
     for name in source_directories:
         if (PROJECT / name).is_dir():
             copy_tree(PROJECT / name, target / name, ignored)
@@ -184,7 +184,7 @@ def app_source(destination):
     for source in sorted((PROJECT / "models").glob("*.json")):
         shutil.copy2(source, checked(target / "models" / source.name))
     write_json(destination / "source-manifest.json", {str(p.relative_to(target)).replace("\\", "/"): sha(p) for p in sorted(target.rglob("*")) if p.is_file()})
-    for filename in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "MODEL_LICENSES.md", "REPRODUCING.md"):
+    for filename in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt", "MODEL_LICENSES.md", "REPRODUCING.md"):
         source = PROJECT / filename
         if source.is_file():
             shutil.copy2(source, checked(destination / filename))
